@@ -5,8 +5,8 @@ use webext_core::api::scripting::{
 use webext_core::{ExtensionId, WebExtResult};
 
 /// Browser engine interface for `scripting.*` (and MV2 `tabs.executeScript` / `tabs.insertCSS` bridge).
-#[async_trait]
-pub trait ScriptingHost: Send + Sync {
+#[async_trait(?Send)]
+pub trait ScriptingHost {
     async fn execute_script(
         &self,
         extension_id: &ExtensionId,

@@ -27,4 +27,4 @@ pub use manifest::{
 pub use match_pattern::{MatchPattern, MatchPatternSet};
 pub use package::{guess_mime_type, normalize_rel_path, ExtensionPackage};
 pub use permissions::{ApiPermission, PermissionSet, PermissionState};
-pub use rpc::{EventPacket, RpcErrorPayload, RpcRequest, RpcResponse};
+pub use rpc::{EventPacket, RpcErrorPayload, RpcRequest, RpcResponse, UntrustedRpcCall};

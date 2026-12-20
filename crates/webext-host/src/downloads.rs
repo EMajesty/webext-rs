@@ -3,8 +3,8 @@ use webext_core::api::downloads::{DownloadItem, DownloadOptions, DownloadQuery};
 use webext_core::WebExtResult;
 
 /// Browser engine interface for `downloads.*`.
-#[async_trait]
-pub trait DownloadsHost: Send + Sync {
+#[async_trait(?Send)]
+pub trait DownloadsHost {
     async fn download(&self, options: DownloadOptions) -> WebExtResult<i64>;
 
     async fn search(&self, query: DownloadQuery) -> WebExtResult<Vec<DownloadItem>>;

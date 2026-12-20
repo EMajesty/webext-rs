@@ -5,8 +5,8 @@ use webext_core::api::tabs::{
 use webext_core::{TabId, WebExtResult};
 
 /// Browser engine interface for the `tabs.*` WebExtension API.
-#[async_trait]
-pub trait TabsHost: Send + Sync {
+#[async_trait(?Send)]
+pub trait TabsHost {
     async fn get(&self, tab_id: TabId) -> WebExtResult<Tab>;
 
     async fn query(&self, query: TabQueryInfo) -> WebExtResult<Vec<Tab>>;

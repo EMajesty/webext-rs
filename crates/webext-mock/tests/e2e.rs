@@ -653,7 +653,7 @@ fn minimal_browser_host_and_js_bridge_shim() {
     /// Demonstrates the smallest possible browser engine integration: only `RuntimeHost` + `EventSink`!
     struct MinimalBrowser;
 
-    #[async_trait]
+    #[async_trait(?Send)]
     impl RuntimeHost for MinimalBrowser {
         async fn browser_info(&self) -> WebExtResult<BrowserInfo> {
             Ok(BrowserInfo {
@@ -674,7 +674,7 @@ fn minimal_browser_host_and_js_bridge_shim() {
         }
     }
 
-    #[async_trait]
+    #[async_trait(?Send)]
     impl EventSink for MinimalBrowser {
         async fn dispatch_event(&self, _event: EventPacket) -> WebExtResult<()> {
             Ok(())

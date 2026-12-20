@@ -3,8 +3,8 @@ use webext_core::api::offscreen::CreateOffscreenDocumentParams;
 use webext_core::{ExtensionId, WebExtResult};
 
 /// Browser engine interface for MV3 `offscreen.*` documents.
-#[async_trait]
-pub trait OffscreenHost: Send + Sync {
+#[async_trait(?Send)]
+pub trait OffscreenHost {
     async fn create_document(
         &self,
         extension_id: &ExtensionId,

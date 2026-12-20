@@ -1,0 +1,19 @@
+[package]
+name = "webext-quickjs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Real QuickJS (rquickjs) JavaScript runtime adapter, extension lifecycle controller, and executable JS conformance suite for webext-rs"
+
+[dependencies]
+async-trait.workspace = true
+rquickjs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+webext-core.workspace = true
+webext-host.workspace = true
+webext-runtime.workspace = true
+
+[dev-dependencies]
+futures-executor.workspace = true
+webext-mock.workspace = true

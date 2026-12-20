@@ -59,6 +59,7 @@ impl MessagingHub {
 
     pub fn open_port(
         &mut self,
+        requested_id: Option<PortId>,
         name: String,
         source_extension: ExtensionId,
         source_context: ContextId,
@@ -66,8 +67,10 @@ impl MessagingHub {
         target_tab: Option<TabId>,
         sender: MessageSender,
     ) -> ActivePort {
-        let seq = self.next_port_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let port_id = PortId::new(format!("port-{seq}"));
+        let port_id = requested_id.unwrap_or_else(|| {
+            let seq = self.next_port_seq.fetch_add(1, Ordering::Relaxed) + 1;
+            PortId::new(format!("port-{seq}"))
+        });
         let port = ActivePort {
             info: PortInfo {
                 port_id: port_id.clone(),
@@ -81,6 +84,20 @@ impl MessagingHub {
         };
         self.ports.insert(port_id, port.clone());
         port
+    }
+
+    /// Removes all ports opened by `context_id` and returns them so peers can be notified.
+    pub fn remove_context(&mut self, context_id: &ContextId) -> Vec<ActivePort> {
+        let mut closed = Vec::new();
+        self.ports.retain(|_, p| {
+            if &p.source_context == context_id {
+                closed.push(p.clone());
+                false
+            } else {
+                true
+            }
+        });
+        closed
     }
 
     pub fn get_port(&self, port_id: &PortId) -> WebExtResult<&ActivePort> {

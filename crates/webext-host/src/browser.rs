@@ -25,7 +25,7 @@ use crate::windows::WindowsHost;
 /// Every other WebExtension subsystem is opt-in and returns `None` by default, allowing
 /// browser engines to adopt APIs incrementally while returning spec-compliant
 /// `UnsupportedApi` errors for unimplemented namespaces.
-pub trait BrowserHost: Send + Sync {
+pub trait BrowserHost {
     /// Core runtime/platform integration (required).
     fn runtime(&self) -> &dyn RuntimeHost;
 

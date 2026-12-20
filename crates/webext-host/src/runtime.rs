@@ -4,8 +4,8 @@ use webext_core::api::runtime::{BrowserInfo, PlatformInfo};
 use webext_core::{ExtensionId, WebExtError, WebExtResult};
 
 /// Core browser runtime & platform hooks that every browser engine must provide.
-#[async_trait]
-pub trait RuntimeHost: Send + Sync {
+#[async_trait(?Send)]
+pub trait RuntimeHost {
     /// URL scheme used for extension-origin URLs (e.g. `"chrome-extension"`, `"moz-extension"`, or `"webext"`).
     fn extension_url_scheme(&self) -> &str {
         "webext"
@@ -66,8 +66,8 @@ pub trait RuntimeHost: Send + Sync {
 
 /// Optional asset loader allowing the runtime to read packaged files from an extension
 /// (e.g. `_locales/en/messages.json`, static DNR ruleset JSON files, content scripts, icons).
-#[async_trait]
-pub trait ExtensionAssetLoader: Send + Sync {
+#[async_trait(?Send)]
+pub trait ExtensionAssetLoader {
     /// Reads a UTF-8 text asset relative to the extension package root.
     async fn read_text(&self, extension_id: &ExtensionId, rel_path: &str) -> WebExtResult<String>;
 

@@ -8,8 +8,8 @@ use webext_core::{ExtensionId, WebExtResult};
 ///
 /// Mutating methods (`set`, `remove`, `clear`) return the per-key [`StorageChange`] delta map
 /// so `webext-runtime` can automatically emit `storage.onChanged` events to extension listeners.
-#[async_trait]
-pub trait StorageHost: Send + Sync {
+#[async_trait(?Send)]
+pub trait StorageHost {
     async fn get(
         &self,
         extension_id: &ExtensionId,

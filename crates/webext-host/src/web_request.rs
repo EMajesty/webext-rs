@@ -4,8 +4,8 @@ use webext_core::{ExtensionId, WebExtResult};
 
 /// Browser engine interface for registering `webRequest.*` network listeners with the browser's
 /// networking stack.
-#[async_trait]
-pub trait WebRequestHost: Send + Sync {
+#[async_trait(?Send)]
+pub trait WebRequestHost {
     async fn add_listener(
         &self,
         extension_id: &ExtensionId,

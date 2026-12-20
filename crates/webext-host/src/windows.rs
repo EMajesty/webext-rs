@@ -3,8 +3,8 @@ use webext_core::api::windows::{CreateWindowData, UpdateWindowInfo, Window, Wind
 use webext_core::{WebExtResult, WindowId};
 
 /// Browser engine interface for the `windows.*` WebExtension API.
-#[async_trait]
-pub trait WindowsHost: Send + Sync {
+#[async_trait(?Send)]
+pub trait WindowsHost {
     async fn get(&self, window_id: WindowId, info: WindowGetInfo) -> WebExtResult<Window>;
 
     async fn get_current(&self, info: WindowGetInfo) -> WebExtResult<Window>;

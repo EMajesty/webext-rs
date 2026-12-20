@@ -49,6 +49,22 @@ pub enum WebRequestStage {
     OnErrorOccurred,
 }
 
+impl WebRequestStage {
+    pub fn event_name(self) -> &'static str {
+        match self {
+            Self::OnBeforeRequest => "webRequest.onBeforeRequest",
+            Self::OnBeforeSendHeaders => "webRequest.onBeforeSendHeaders",
+            Self::OnSendHeaders => "webRequest.onSendHeaders",
+            Self::OnHeadersReceived => "webRequest.onHeadersReceived",
+            Self::OnAuthRequired => "webRequest.onAuthRequired",
+            Self::OnBeforeRedirect => "webRequest.onBeforeRedirect",
+            Self::OnResponseStarted => "webRequest.onResponseStarted",
+            Self::OnCompleted => "webRequest.onCompleted",
+            Self::OnErrorOccurred => "webRequest.onErrorOccurred",
+        }
+    }
+}
+
 /// Filter passed when registering a `webRequest` listener (`webRequest.RequestFilter`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

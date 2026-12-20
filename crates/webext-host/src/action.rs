@@ -6,8 +6,8 @@ use webext_core::api::action::{
 use webext_core::{ExtensionId, TabId, WebExtResult};
 
 /// Browser engine interface for the unified MV3 `action.*` and MV2 `browserAction.*`/`pageAction.*` APIs.
-#[async_trait]
-pub trait ActionHost: Send + Sync {
+#[async_trait(?Send)]
+pub trait ActionHost {
     async fn set_title(
         &self,
         extension_id: &ExtensionId,

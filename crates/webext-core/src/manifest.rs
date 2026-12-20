@@ -453,7 +453,25 @@ impl NormalizedManifest {
         for cmd in out.commands.values_mut() {
             cmd.description = cmd.description.as_deref().map(&loc);
         }
+        localize_json_value(&mut out.raw, &loc);
         out
+    }
+}
+
+fn localize_json_value(val: &mut Value, loc: &impl Fn(&str) -> String) {
+    match val {
+        Value::String(s) if s.contains("__MSG_") => *s = loc(s),
+        Value::Array(arr) => {
+            for item in arr {
+                localize_json_value(item, loc);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                localize_json_value(v, loc);
+            }
+        }
+        _ => {}
     }
 }
 

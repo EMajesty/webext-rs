@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use webext_core::{ContextId, EventPacket, ExtensionId, WebExtResult};
 use webext_host::EventSink;
 
-/// Tracks optional per-context event listener subscriptions and routes events to [`EventSink`].
+/// Tracks per-context event listener subscriptions and routes events to [`EventSink`].
 #[derive(Debug, Default)]
 pub struct EventRouter {
     /// Map of `(extension_id, event_name) -> set of subscribed context IDs`.
@@ -55,13 +55,34 @@ impl EventRouter {
         event: &str,
         args: Vec<Value>,
     ) -> Vec<EventPacket> {
+        self.build_packets_except(ext_id, None, event, args)
+    }
+
+    /// Computes [`EventPacket`]s for `(extension_id, event, args)`, excluding `exclude_ctx`
+    /// when per-context listeners are registered (prevents a realm from receiving its own `runtime.sendMessage`).
+    pub fn build_packets_except(
+        &self,
+        ext_id: &ExtensionId,
+        exclude_ctx: Option<&ContextId>,
+        event: &str,
+        args: Vec<Value>,
+    ) -> Vec<EventPacket> {
         let key = (ext_id.clone(), event.to_owned());
         match self.subscriptions.get(&key) {
             Some(contexts) if !contexts.is_empty() => contexts
                 .iter()
-                .map(|ctx| EventPacket::for_context(ext_id.clone(), ctx.clone(), event, args.clone()))
+                .filter(|ctx| exclude_ctx.is_none_or(|ex| *ctx != ex))
+                .map(|ctx| {
+                    EventPacket::for_context(ext_id.clone(), ctx.clone(), event, args.clone())
+                })
                 .collect(),
-            _ => vec![EventPacket::new(ext_id.clone(), event, args)],
+            _ => {
+                let mut pkt = EventPacket::new(ext_id.clone(), event, args);
+                if let Some(ex) = exclude_ctx {
+                    pkt = pkt.excluding_context(ex.clone());
+                }
+                vec![pkt]
+            }
         }
     }
 }
@@ -71,4 +92,22 @@ pub async fn dispatch_packets(sink: &dyn EventSink, packets: Vec<EventPacket>) -
         sink.dispatch_event(pkt).await?;
     }
     Ok(())
+}
+
+pub async fn dispatch_packets_with_reply(
+    sink: &dyn EventSink,
+    packets: Vec<EventPacket>,
+) -> WebExtResult<Option<Value>> {
+    let mut first_reply: Option<Value> = None;
+    for pkt in packets {
+        if let Some(reply) = sink.dispatch_event_with_reply(pkt).await? {
+            if first_reply.is_none()
+                || reply.get("__webext_reply").is_some()
+                || reply.get("__webext_error").is_some()
+            {
+                first_reply = Some(reply);
+            }
+        }
+    }
+    Ok(first_reply)
 }

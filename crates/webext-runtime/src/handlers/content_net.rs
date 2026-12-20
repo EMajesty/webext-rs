@@ -100,6 +100,7 @@ async fn verify_tab_host_access<H: BrowserHost>(
 pub async fn dispatch_web_request<H: BrowserHost>(
     d: &RpcDispatcher<'_, H>,
     ext: &LoadedExtension,
+    caller: &webext_core::CallerContext,
     method: &str,
     args: Value,
 ) -> WebExtResult<Value> {
@@ -121,9 +122,13 @@ pub async fn dispatch_web_request<H: BrowserHost>(
             }
             wr.add_listener(&ext.id, spec.clone()).await?;
             if let Some(loaded) = d.manager.extensions.write().unwrap().get_mut(&ext.id) {
-                loaded
-                    .web_request_listeners
-                    .insert(spec.listener_id.clone(), spec);
+                loaded.web_request_listeners.insert(
+                    spec.listener_id.clone(),
+                    crate::extension::RegisteredWebRequestListener {
+                        context_id: caller.context_id.clone(),
+                        spec,
+                    },
+                );
             }
             Ok(Value::Null)
         }

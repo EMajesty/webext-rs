@@ -11,6 +11,38 @@ use webext_core::{
 };
 use webext_host::BrowserHost;
 
+pub fn dispatch_events<H: BrowserHost>(
+    d: &RpcDispatcher<'_, H>,
+    ext: &LoadedExtension,
+    caller: &CallerContext,
+    method: &str,
+    args: Value,
+) -> WebExtResult<Value> {
+    #[derive(Deserialize)]
+    struct EventSubArgs {
+        event: String,
+    }
+    let parsed: EventSubArgs = RpcDispatcher::<H>::parse_args(&format!("__events.{method}"), args)?;
+    match method {
+        "addListener" => {
+            d.manager
+                .register_event_listener(ext.id.clone(), caller.context_id.clone(), parsed.event);
+            Ok(Value::Null)
+        }
+        "removeListener" => {
+            d.manager
+                .events
+                .write()
+                .unwrap()
+                .unsubscribe(&ext.id, &caller.context_id, &parsed.event);
+            Ok(Value::Null)
+        }
+        _ => Err(WebExtError::UnsupportedMethod {
+            method: format!("__events.{method}"),
+        }),
+    }
+}
+
 pub async fn dispatch_runtime<H: BrowserHost>(
     d: &RpcDispatcher<'_, H>,
     ext: &LoadedExtension,
@@ -70,19 +102,62 @@ pub async fn dispatch_runtime<H: BrowserHost>(
                 "runtime.onMessageExternal"
             };
             if parsed.expect_response {
-                let (msg_id, rx) = d.manager.messaging.write().unwrap().register_pending_message();
+                let (msg_id, mut rx) = d.manager.messaging.write().unwrap().register_pending_message();
                 let meta = json!({ "messageId": msg_id });
-                if let Err(e) = d
+                let reply_res = d
                     .manager
-                    .emit_to_extension(&target_ext, event, vec![parsed.message, json!(sender), meta])
-                    .await
-                {
-                    d.manager
-                        .messaging
-                        .write()
-                        .unwrap()
-                        .cancel_pending_message(msg_id);
-                    return Err(e);
+                    .emit_to_extension_except_with_reply(
+                        &target_ext,
+                        Some(&caller.context_id),
+                        event,
+                        vec![parsed.message, json!(sender), meta],
+                    )
+                    .await;
+                match reply_res {
+                    Err(e) => {
+                        d.manager
+                            .messaging
+                            .write()
+                            .unwrap()
+                            .cancel_pending_message(msg_id);
+                        return Err(e);
+                    }
+                    Ok(Some(val)) => {
+                        if let Some(reply) = val.get("__webext_reply") {
+                            d.manager
+                                .messaging
+                                .write()
+                                .unwrap()
+                                .cancel_pending_message(msg_id);
+                            return Ok(reply.clone());
+                        }
+                        if let Some(err_str) = val.get("__webext_error").and_then(Value::as_str) {
+                            d.manager
+                                .messaging
+                                .write()
+                                .unwrap()
+                                .cancel_pending_message(msg_id);
+                            return Err(WebExtError::HostError(err_str.to_owned()));
+                        }
+                        if val.get("__webext_no_reply").and_then(Value::as_bool) == Some(true) {
+                            d.manager
+                                .messaging
+                                .write()
+                                .unwrap()
+                                .cancel_pending_message(msg_id);
+                            return Ok(Value::Null);
+                        }
+                        // Otherwise fall through to await async reply via `rx`
+                    }
+                    Ok(None) => {
+                        // EventSink did not return an inline reply; check if messageResponse already arrived
+                        if let Ok(Some(ready)) = rx.try_recv() {
+                            return match ready {
+                                Ok(v) => Ok(v),
+                                Err(err_msg) => Err(WebExtError::HostError(err_msg)),
+                            };
+                        }
+                    }
                 }
                 match rx.await {
                     Ok(Ok(reply)) => Ok(reply),
@@ -91,7 +166,12 @@ pub async fn dispatch_runtime<H: BrowserHost>(
                 }
             } else {
                 d.manager
-                    .emit_to_extension(&target_ext, event, vec![parsed.message, json!(sender)])
+                    .emit_to_extension_except(
+                        &target_ext,
+                        Some(&caller.context_id),
+                        event,
+                        vec![parsed.message, json!(sender)],
+                    )
                     .await?;
                 Ok(json!({ "delivered": true }))
             }
@@ -146,6 +226,8 @@ pub async fn dispatch_runtime<H: BrowserHost>(
                 #[serde(default)]
                 extension_id: Option<ExtensionId>,
                 #[serde(default)]
+                port_id: Option<PortId>,
+                #[serde(default)]
                 connect_info: ConnectInfo,
             }
             #[derive(Deserialize, Default)]
@@ -162,6 +244,7 @@ pub async fn dispatch_runtime<H: BrowserHost>(
             let _ = d.require_enabled_extension(&target_ext)?;
             let sender = d.build_sender(caller).await;
             let port = d.manager.messaging.write().unwrap().open_port(
+                parsed.port_id,
                 parsed.connect_info.name,
                 ext.id.clone(),
                 caller.context_id.clone(),
@@ -175,7 +258,12 @@ pub async fn dispatch_runtime<H: BrowserHost>(
                 "runtime.onConnectExternal"
             };
             d.manager
-                .emit_to_extension(&target_ext, event, vec![json!(port.info)])
+                .emit_to_extension_except(
+                    &target_ext,
+                    Some(&caller.context_id),
+                    event,
+                    vec![json!(port.info)],
+                )
                 .await?;
             Ok(json!(port.info))
         }
@@ -193,7 +281,12 @@ pub async fn dispatch_runtime<H: BrowserHost>(
             // Route to the opposite endpoint of the port
             if caller.context_id == port.source_context {
                 d.manager
-                    .emit_to_extension(&port.target_extension, "runtime.onPortMessage", payload)
+                    .emit_to_extension_except(
+                        &port.target_extension,
+                        Some(&caller.context_id),
+                        "runtime.onPortMessage",
+                        payload,
+                    )
                     .await?;
             } else {
                 d.manager
@@ -225,8 +318,9 @@ pub async fn dispatch_runtime<H: BrowserHost>(
                 let payload = vec![json!({ "portId": parsed.port_id })];
                 if caller.context_id == port.source_context {
                     d.manager
-                        .emit_to_extension(
+                        .emit_to_extension_except(
                             &port.target_extension,
+                            Some(&caller.context_id),
                             "runtime.onPortDisconnect",
                             payload,
                         )

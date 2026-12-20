@@ -3,8 +3,8 @@ use webext_core::api::notifications::NotificationOptions;
 use webext_core::{ExtensionId, WebExtResult};
 
 /// Browser engine interface for `notifications.*`.
-#[async_trait]
-pub trait NotificationsHost: Send + Sync {
+#[async_trait(?Send)]
+pub trait NotificationsHost {
     async fn create(
         &self,
         extension_id: &ExtensionId,

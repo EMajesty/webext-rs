@@ -385,7 +385,7 @@ impl BrowserHost for MockBrowser {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl RuntimeHost for MockBrowser {
     fn ui_locale(&self) -> String {
         self.ui_locale.read().unwrap().clone()
@@ -419,7 +419,7 @@ impl RuntimeHost for MockBrowser {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl ExtensionAssetLoader for MockBrowser {
     async fn read_text(&self, extension_id: &ExtensionId, rel_path: &str) -> WebExtResult<String> {
         self.assets
@@ -431,7 +431,7 @@ impl ExtensionAssetLoader for MockBrowser {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl EventSink for MockBrowser {
     async fn dispatch_event(&self, event: EventPacket) -> WebExtResult<()> {
         self.dispatched_events.write().unwrap().push(event);
@@ -439,7 +439,7 @@ impl EventSink for MockBrowser {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl TabsHost for MockBrowser {
     async fn get(&self, tab_id: TabId) -> WebExtResult<Tab> {
         self.tabs
@@ -618,7 +618,7 @@ impl TabsHost for MockBrowser {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl WindowsHost for MockBrowser {
     async fn get(&self, window_id: WindowId, info: WindowGetInfo) -> WebExtResult<Window> {
         let win = self
@@ -754,7 +754,7 @@ impl WindowsHost for MockBrowser {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl StorageHost for MockBrowser {
     async fn get(
         &self,
@@ -890,7 +890,7 @@ impl StorageHost for MockBrowser {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl ActionHost for MockBrowser {
     async fn set_title(
         &self,
@@ -1050,7 +1050,7 @@ impl ActionHost for MockBrowser {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl MenusHost for MockBrowser {
     async fn create(
         &self,
@@ -1110,7 +1110,7 @@ impl MenusHost for MockBrowser {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl BookmarksHost for MockBrowser {
     async fn get(&self, ids: Vec<BookmarkId>) -> WebExtResult<Vec<BookmarkTreeNode>> {
         let map = self.bookmarks.read().unwrap();
@@ -1283,7 +1283,7 @@ impl BookmarksHost for MockBrowser {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl HistoryHost for MockBrowser {
     async fn search(&self, query: HistorySearchQuery) -> WebExtResult<Vec<HistoryItem>> {
         let map = self.history.read().unwrap();
@@ -1379,7 +1379,7 @@ impl HistoryHost for MockBrowser {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl ScriptingHost for MockBrowser {
     async fn execute_script(
         &self,
@@ -1503,7 +1503,7 @@ impl ScriptingHost for MockBrowser {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl WebRequestHost for MockBrowser {
     async fn add_listener(
         &self,
@@ -1530,7 +1530,7 @@ impl WebRequestHost for MockBrowser {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl CookiesHost for MockBrowser {
     async fn get(&self, details: CookieDetails) -> WebExtResult<Option<Cookie>> {
         let parsed = Url::parse(&details.url)
@@ -1656,7 +1656,7 @@ fn domain_matches_cookie(host: &str, cookie_domain: &str) -> bool {
     h == d || (h.len() > d.len() && h.ends_with(&d) && h.as_bytes()[h.len() - d.len() - 1] == b'.')
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl AlarmsHost for MockBrowser {
     async fn create(
         &self,
@@ -1719,7 +1719,7 @@ impl AlarmsHost for MockBrowser {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl PermissionsHost for MockBrowser {
     async fn prompt_optional_permissions(
         &self,
@@ -1731,7 +1731,7 @@ impl PermissionsHost for MockBrowser {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl WebNavigationHost for MockBrowser {
     async fn get_frame(&self, tab_id: TabId, frame_id: FrameId) -> WebExtResult<Option<FrameDetails>> {
         let all = self.get_all_frames(tab_id).await?;
@@ -1753,7 +1753,7 @@ impl WebNavigationHost for MockBrowser {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl CommandsHost for MockBrowser {
     async fn get_all(&self, extension_id: &ExtensionId) -> WebExtResult<Vec<CommandInfo>> {
         Ok(self
@@ -1766,7 +1766,7 @@ impl CommandsHost for MockBrowser {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl NotificationsHost for MockBrowser {
     async fn create(
         &self,
@@ -1830,7 +1830,7 @@ impl NotificationsHost for MockBrowser {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl DownloadsHost for MockBrowser {
     async fn download(&self, options: DownloadOptions) -> WebExtResult<i64> {
         let id = self.next_download_id.fetch_add(1, Ordering::Relaxed);
@@ -1935,7 +1935,7 @@ impl DownloadsHost for MockBrowser {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl SidePanelHost for MockBrowser {
     async fn set_options(
         &self,
@@ -2000,7 +2000,7 @@ impl SidePanelHost for MockBrowser {
     }
 }
 
-#[async_trait]
+#[async_trait(?Send)]
 impl OffscreenHost for MockBrowser {
     async fn create_document(
         &self,

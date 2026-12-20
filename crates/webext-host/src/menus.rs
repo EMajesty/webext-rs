@@ -3,8 +3,8 @@ use webext_core::api::menus::{CreateMenuProperties, UpdateMenuProperties};
 use webext_core::{ExtensionId, MenuItemId, WebExtResult};
 
 /// Browser engine interface for unified `menus.*` and `contextMenus.*`.
-#[async_trait]
-pub trait MenusHost: Send + Sync {
+#[async_trait(?Send)]
+pub trait MenusHost {
     async fn create(
         &self,
         extension_id: &ExtensionId,

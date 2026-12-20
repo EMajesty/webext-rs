@@ -1,6 +1,8 @@
 use crate::dispatcher::RpcDispatcher;
-use crate::events::{dispatch_packets, EventRouter};
-use crate::extension::{ExtensionState, InstallOptions, LoadedExtension};
+use crate::events::{dispatch_packets, dispatch_packets_with_reply, EventRouter};
+use crate::extension::{
+    ExtensionState, InstallOptions, LoadedExtension, RegisteredWebRequestListener,
+};
 use crate::js_bridge::{generate_js_bridge_shim, JsBridgeConfig};
 use crate::messaging::MessagingHub;
 use crate::snapshot::{ExtensionSnapshot, RuntimeSnapshot};
@@ -16,12 +18,16 @@ use webext_core::api::menus::MenuOnClickData;
 use webext_core::api::runtime::{InstalledDetails, OnInstalledReason};
 use webext_core::api::tabs::Tab;
 use webext_core::api::web_navigation::{NavigationDetails, NavigationEventType};
-use webext_core::api::web_request::{WebRequestDetails, WebRequestListenerSpec, WebRequestStage};
+use webext_core::api::web_request::{
+    merge_blocking_responses, BlockingResponse, WebRequestDetails, WebRequestListenerSpec,
+    WebRequestStage,
+};
 use webext_core::match_pattern::glob_match;
 use webext_core::{
     guess_mime_type, normalize_rel_path, ApiPermission, CallerContext, ContentScriptManifest,
     ContextId, EventPacket, ExtensionId, ExtensionPackage, LocaleCatalog, ManifestVersion,
-    NormalizedManifest, PermissionState, RpcRequest, RpcResponse, TabId, WebExtError, WebExtResult,
+    NormalizedManifest, PermissionState, RpcRequest, RpcResponse, TabId, UntrustedRpcCall,
+    WebExtError, WebExtResult,
 };
 use webext_host::BrowserHost;
 
@@ -304,9 +310,109 @@ impl<H: BrowserHost> ExtensionManager<H> {
     }
 
     /// Generates the engine-agnostic JS bridge shim (`browser.*` and `chrome.*`) for a JS realm.
+    ///
+    /// Note: caller identity is NEVER embedded in the JS shim; the host JS engine binding must
+    /// attach the trusted [`CallerContext`] when forwarding calls via [`Self::dispatch_untrusted`]
+    /// or [`Self::dispatch_untrusted_json`].
     pub fn generate_js_shim(&self, caller: CallerContext) -> String {
-        let cfg = JsBridgeConfig::new(caller, self.host.runtime().extension_url_scheme());
+        let manifest_raw = self
+            .get_extension(&caller.extension_id)
+            .map(|e| e.manifest.raw)
+            .unwrap_or_else(|| json!({}));
+        let cfg = JsBridgeConfig {
+            extension_id: caller.extension_id,
+            extension_url_scheme: self.host.runtime().extension_url_scheme().to_owned(),
+            ui_locale: self.host.runtime().ui_locale(),
+            manifest_raw,
+            expose_chrome_alias: true,
+        };
         generate_js_bridge_shim(&cfg)
+    }
+
+    /// Dispatches an untrusted RPC call originating from a JS realm using the **host-bound**
+    /// trusted [`CallerContext`], preventing JS from spoofing its extension ID or context type.
+    pub async fn dispatch_untrusted(
+        &self,
+        trusted_caller: &CallerContext,
+        call: UntrustedRpcCall,
+    ) -> RpcResponse {
+        self.dispatch_rpc(call.into_trusted(trusted_caller.clone()))
+            .await
+    }
+
+    /// JSON-string entry point for JS engine bindings that attach the trusted [`CallerContext`]
+    /// on the Rust host side (recommended over `dispatch_rpc_json` for untrusted JS realms).
+    pub async fn dispatch_untrusted_json(
+        &self,
+        trusted_caller: &CallerContext,
+        call_json: &str,
+    ) -> String {
+        let resp = match serde_json::from_str::<UntrustedRpcCall>(call_json) {
+            Ok(call) => self.dispatch_untrusted(trusted_caller, call).await,
+            Err(e) => RpcResponse::err(
+                0,
+                &WebExtError::InvalidArguments {
+                    method: "<rpc>".into(),
+                    reason: e.to_string(),
+                },
+            ),
+        };
+        serde_json::to_string(&resp).unwrap_or_else(|_| {
+            r#"{"request_id":0,"error":{"code":"INTERNAL","message":"failed to serialize response"}}"#
+                .to_owned()
+        })
+    }
+
+    /// Tears down a JS execution realm: removes its event subscriptions, unregisters its
+    /// `webRequest` listeners from the host, and disconnects its open `Port`s (notifying peers).
+    pub async fn teardown_context(
+        &self,
+        ext_id: &ExtensionId,
+        context_id: &ContextId,
+    ) -> WebExtResult<()> {
+        self.events
+            .write()
+            .unwrap()
+            .remove_context(ext_id, context_id);
+
+        // Remove webRequest listeners owned by this context
+        let removed_wr: Vec<String> = {
+            let mut map = self.extensions.write().unwrap();
+            if let Some(ext) = map.get_mut(ext_id) {
+                let ids: Vec<String> = ext
+                    .web_request_listeners
+                    .iter()
+                    .filter(|(_, l)| &l.context_id == context_id)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                for id in &ids {
+                    ext.web_request_listeners.remove(id);
+                }
+                ids
+            } else {
+                Vec::new()
+            }
+        };
+        if let Some(wr) = self.host.web_request() {
+            for lid in removed_wr {
+                let _ = wr.remove_listener(ext_id, &lid).await;
+            }
+        }
+
+        // Disconnect ports opened by this context and notify peers
+        let closed_ports = self.messaging.write().unwrap().remove_context(context_id);
+        for port in closed_ports {
+            let payload = vec![json!({ "portId": port.info.port_id })];
+            let _ = self
+                .emit_to_extension_except(
+                    &port.target_extension,
+                    Some(context_id),
+                    "runtime.onPortDisconnect",
+                    payload,
+                )
+                .await;
+        }
+        Ok(())
     }
 
     /// Dispatches a structured [`RpcRequest`] from a JS realm and returns an [`RpcResponse`].
@@ -447,6 +553,17 @@ impl<H: BrowserHost> ExtensionManager<H> {
         stage: WebRequestStage,
         request: &WebRequestDetails,
     ) -> Vec<(ExtensionId, WebRequestListenerSpec)> {
+        self.matching_web_request_entries(stage, request)
+            .into_iter()
+            .map(|(ext_id, reg)| (ext_id, reg.spec))
+            .collect()
+    }
+
+    fn matching_web_request_entries(
+        &self,
+        stage: WebRequestStage,
+        request: &WebRequestDetails,
+    ) -> Vec<(ExtensionId, RegisteredWebRequestListener)> {
         let map = self.extensions.read().unwrap();
         let mut matches = Vec::new();
         for ext in map.values() {
@@ -456,13 +573,56 @@ impl<H: BrowserHost> ExtensionManager<H> {
             {
                 continue;
             }
-            for spec in ext.web_request_listeners.values() {
-                if spec.stage == stage && spec.filter.matches(request) {
-                    matches.push((ext.id.clone(), spec.clone()));
+            for reg in ext.web_request_listeners.values() {
+                if reg.spec.stage == stage && reg.spec.filter.matches(request) {
+                    matches.push((ext.id.clone(), reg.clone()));
                 }
             }
         }
         matches
+    }
+
+    /// Dispatches a `webRequest` lifecycle event to all matching extension listeners,
+    /// collecting and merging [`BlockingResponse`] decisions from blocking listeners.
+    pub async fn dispatch_web_request(
+        &self,
+        stage: WebRequestStage,
+        details: &WebRequestDetails,
+    ) -> WebExtResult<BlockingResponse> {
+        let entries = self.matching_web_request_entries(stage, details);
+        let event_name = stage.event_name();
+        let mut blocking_responses = Vec::new();
+
+        for (ext_id, reg) in entries {
+            let is_blocking = reg.spec.extra_info_spec.iter().any(|s| s == "blocking");
+            let pkt = EventPacket::for_context(
+                ext_id,
+                reg.context_id,
+                event_name,
+                vec![
+                    json!(details),
+                    json!({ "listenerId": reg.spec.listener_id, "blocking": is_blocking }),
+                ],
+            );
+            if is_blocking {
+                if let Some(reply) = self
+                    .host
+                    .event_sink()
+                    .dispatch_event_with_reply(pkt)
+                    .await?
+                {
+                    if !reply.is_null() {
+                        if let Ok(br) = serde_json::from_value::<BlockingResponse>(reply) {
+                            blocking_responses.push(br);
+                        }
+                    }
+                }
+            } else {
+                self.host.event_sink().dispatch_event(pkt).await?;
+            }
+        }
+
+        Ok(merge_blocking_responses(&blocking_responses))
     }
 
     /// Resolves an extension-origin URL (e.g. `webext://<id>/assets/icon.png`) into raw bytes
@@ -646,8 +806,38 @@ impl<H: BrowserHost> ExtensionManager<H> {
         event: &str,
         args: Vec<Value>,
     ) -> WebExtResult<()> {
-        let packets = self.events.read().unwrap().build_packets(ext_id, event, args);
+        self.emit_to_extension_except(ext_id, None, event, args)
+            .await
+    }
+
+    pub(crate) async fn emit_to_extension_except(
+        &self,
+        ext_id: &ExtensionId,
+        exclude_ctx: Option<&ContextId>,
+        event: &str,
+        args: Vec<Value>,
+    ) -> WebExtResult<()> {
+        let packets = self
+            .events
+            .read()
+            .unwrap()
+            .build_packets_except(ext_id, exclude_ctx, event, args);
         dispatch_packets(self.host.event_sink(), packets).await
+    }
+
+    pub(crate) async fn emit_to_extension_except_with_reply(
+        &self,
+        ext_id: &ExtensionId,
+        exclude_ctx: Option<&ContextId>,
+        event: &str,
+        args: Vec<Value>,
+    ) -> WebExtResult<Option<Value>> {
+        let packets = self
+            .events
+            .read()
+            .unwrap()
+            .build_packets_except(ext_id, exclude_ctx, event, args);
+        dispatch_packets_with_reply(self.host.event_sink(), packets).await
     }
 
     pub(crate) async fn emit_direct(&self, packet: EventPacket) -> WebExtResult<()> {

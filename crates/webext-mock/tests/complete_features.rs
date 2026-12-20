@@ -132,7 +132,7 @@ fn async_request_response_messaging_round_trip() {
         manager: OnceLock<Arc<ExtensionManager<EchoResponderHost>>>,
     }
 
-    #[async_trait]
+    #[async_trait(?Send)]
     impl RuntimeHost for EchoResponderHost {
         async fn browser_info(&self) -> WebExtResult<webext_core::api::runtime::BrowserInfo> {
             Ok(webext_core::api::runtime::BrowserInfo {
@@ -153,7 +153,7 @@ fn async_request_response_messaging_round_trip() {
         }
     }
 
-    #[async_trait]
+    #[async_trait(?Send)]
     impl EventSink for EchoResponderHost {
         async fn dispatch_event(&self, event: EventPacket) -> WebExtResult<()> {
             if event.event == "runtime.onMessage" && event.args.len() >= 3 {

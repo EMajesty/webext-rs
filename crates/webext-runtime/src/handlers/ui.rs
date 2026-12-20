@@ -137,19 +137,60 @@ pub async fn dispatch_tabs<H: BrowserHost>(
             let _ = tabs.get(parsed.tab_id).await?;
             let sender = d.build_sender(caller).await;
             if parsed.expect_response {
-                let (msg_id, rx) = d.manager.messaging.write().unwrap().register_pending_message();
+                let (msg_id, mut rx) = d.manager.messaging.write().unwrap().register_pending_message();
                 let meta = json!({ "targetTabId": parsed.tab_id, "messageId": msg_id });
-                if let Err(e) = d
+                let reply_res = d
                     .manager
-                    .emit_to_extension(&ext.id, "runtime.onMessage", vec![parsed.message, json!(sender), meta])
-                    .await
-                {
-                    d.manager
-                        .messaging
-                        .write()
-                        .unwrap()
-                        .cancel_pending_message(msg_id);
-                    return Err(e);
+                    .emit_to_extension_except_with_reply(
+                        &ext.id,
+                        Some(&caller.context_id),
+                        "runtime.onMessage",
+                        vec![parsed.message, json!(sender), meta],
+                    )
+                    .await;
+                match reply_res {
+                    Err(e) => {
+                        d.manager
+                            .messaging
+                            .write()
+                            .unwrap()
+                            .cancel_pending_message(msg_id);
+                        return Err(e);
+                    }
+                    Ok(Some(val)) => {
+                        if let Some(reply) = val.get("__webext_reply") {
+                            d.manager
+                                .messaging
+                                .write()
+                                .unwrap()
+                                .cancel_pending_message(msg_id);
+                            return Ok(reply.clone());
+                        }
+                        if let Some(err_str) = val.get("__webext_error").and_then(Value::as_str) {
+                            d.manager
+                                .messaging
+                                .write()
+                                .unwrap()
+                                .cancel_pending_message(msg_id);
+                            return Err(WebExtError::HostError(err_str.to_owned()));
+                        }
+                        if val.get("__webext_no_reply").and_then(Value::as_bool) == Some(true) {
+                            d.manager
+                                .messaging
+                                .write()
+                                .unwrap()
+                                .cancel_pending_message(msg_id);
+                            return Ok(Value::Null);
+                        }
+                    }
+                    Ok(None) => {
+                        if let Ok(Some(ready)) = rx.try_recv() {
+                            return match ready {
+                                Ok(v) => Ok(v),
+                                Err(err_msg) => Err(WebExtError::HostError(err_msg)),
+                            };
+                        }
+                    }
                 }
                 match rx.await {
                     Ok(Ok(reply)) => Ok(reply),
@@ -158,8 +199,9 @@ pub async fn dispatch_tabs<H: BrowserHost>(
                 }
             } else {
                 d.manager
-                    .emit_to_extension(
+                    .emit_to_extension_except(
                         &ext.id,
+                        Some(&caller.context_id),
                         "runtime.onMessage",
                         vec![
                             parsed.message,
@@ -177,6 +219,8 @@ pub async fn dispatch_tabs<H: BrowserHost>(
             struct TabConnectArgs {
                 tab_id: TabId,
                 #[serde(default)]
+                port_id: Option<webext_core::PortId>,
+                #[serde(default)]
                 connect_info: ConnectInfo,
             }
             #[derive(Deserialize, Default)]
@@ -188,6 +232,7 @@ pub async fn dispatch_tabs<H: BrowserHost>(
             let _ = tabs.get(parsed.tab_id).await?;
             let sender = d.build_sender(caller).await;
             let port = d.manager.messaging.write().unwrap().open_port(
+                parsed.port_id,
                 parsed.connect_info.name,
                 ext.id.clone(),
                 caller.context_id.clone(),
@@ -196,7 +241,12 @@ pub async fn dispatch_tabs<H: BrowserHost>(
                 sender,
             );
             d.manager
-                .emit_to_extension(&ext.id, "runtime.onConnect", vec![json!(port.info)])
+                .emit_to_extension_except(
+                    &ext.id,
+                    Some(&caller.context_id),
+                    "runtime.onConnect",
+                    vec![json!(port.info), json!({ "targetTabId": parsed.tab_id })],
+                )
                 .await?;
             Ok(json!(port.info))
         }

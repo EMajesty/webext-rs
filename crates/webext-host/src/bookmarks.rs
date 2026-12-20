@@ -6,8 +6,8 @@ use webext_core::api::bookmarks::{
 use webext_core::{BookmarkId, WebExtResult};
 
 /// Browser engine interface for `bookmarks.*`.
-#[async_trait]
-pub trait BookmarksHost: Send + Sync {
+#[async_trait(?Send)]
+pub trait BookmarksHost {
     async fn get(&self, ids: Vec<BookmarkId>) -> WebExtResult<Vec<BookmarkTreeNode>>;
 
     async fn get_children(&self, id: &BookmarkId) -> WebExtResult<Vec<BookmarkTreeNode>>;

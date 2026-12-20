@@ -3,9 +3,16 @@ use std::sync::Arc;
 use webext_core::api::dnr::DnrRule;
 use webext_core::api::web_request::WebRequestListenerSpec;
 use webext_core::{
-    ExtensionId, ExtensionPackage, LocaleCatalog, NormalizedManifest, PermissionState, RuleId,
-    TabId,
+    ContextId, ExtensionId, ExtensionPackage, LocaleCatalog, NormalizedManifest, PermissionState,
+    RuleId, TabId,
 };
+
+/// A `webRequest` listener bound to the JS execution context that registered it.
+#[derive(Debug, Clone)]
+pub struct RegisteredWebRequestListener {
+    pub context_id: ContextId,
+    pub spec: WebRequestListenerSpec,
+}
 
 /// Lifecycle state of an installed WebExtension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -49,8 +56,8 @@ pub struct LoadedExtension {
     pub dnr_dynamic_rules: HashMap<RuleId, DnrRule>,
     /// Session-scoped DNR rules (cleared on browser restart).
     pub dnr_session_rules: HashMap<RuleId, DnrRule>,
-    /// Registered `webRequest` listeners keyed by listener ID.
-    pub web_request_listeners: HashMap<String, WebRequestListenerSpec>,
+    /// Registered `webRequest` listeners keyed by listener ID (with owning JS context).
+    pub web_request_listeners: HashMap<String, RegisteredWebRequestListener>,
     /// Tabs temporarily granted host access via `activeTab` user gesture.
     pub active_tab_grants: HashSet<TabId>,
 }

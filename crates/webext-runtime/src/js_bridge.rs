@@ -1,10 +1,17 @@
+use serde_json::Value;
 use webext_core::{CallerContext, ExtensionId};
 
 /// Configuration for generating an engine-agnostic JavaScript WebExtension API shim.
+///
+/// Security note: [`JsBridgeConfig`] intentionally does NOT embed sensitive [`CallerContext`]
+/// privilege fields into JavaScript; the host JS engine binding attaches the trusted caller
+/// context on the Rust side via `ExtensionManager::dispatch_untrusted_json`.
 #[derive(Debug, Clone)]
 pub struct JsBridgeConfig {
-    pub caller: CallerContext,
+    pub extension_id: ExtensionId,
     pub extension_url_scheme: String,
+    pub ui_locale: String,
+    pub manifest_raw: Value,
     /// Expose both `globalThis.browser` (Promise-based) and `globalThis.chrome` (callback + Promise).
     pub expose_chrome_alias: bool,
 }
@@ -12,31 +19,44 @@ pub struct JsBridgeConfig {
 impl JsBridgeConfig {
     pub fn new(caller: CallerContext, extension_url_scheme: impl Into<String>) -> Self {
         Self {
-            caller,
+            extension_id: caller.extension_id,
             extension_url_scheme: extension_url_scheme.into(),
+            ui_locale: "en-US".to_owned(),
+            manifest_raw: Value::Object(Default::default()),
             expose_chrome_alias: true,
         }
     }
 
     pub fn extension_id(&self) -> &ExtensionId {
-        &self.caller.extension_id
+        &self.extension_id
     }
 }
 
 /// Generates a self-contained ES2020 JavaScript shim exposing `browser.*` (and optionally `chrome.*`)
-/// over a minimal two-function native host bridge:
+/// over a minimal host bridge with full WebExtension synchronous + asynchronous semantics:
 ///
-/// 1. Host JS engine registers `globalThis.__webext_invoke(requestJson)` which forwards the JSON
-///    string to `ExtensionManager::dispatch_rpc_json` and invokes `globalThis.__webext_resolve(responseJson)`
-///    (either synchronously or asynchronously on the realm's microtask/event loop).
-/// 2. Host JS engine forwards incoming `EventPacket` JSON strings from `EventSink` into
-///    `globalThis.__webext_dispatch_event(eventPacketJson)`.
+/// - **Host hooks**:
+///   1. `globalThis.__webext_invoke(requestJson)` — async RPC returning a JSON string or Promise,
+///      or resolving later via `globalThis.__webext_resolve(responseJson)`.
+///   2. `globalThis.__webext_invoke_sync(requestJson)` — optional synchronous RPC returning a
+///      response JSON string immediately (used by synchronous spec APIs: `runtime.getManifest`,
+///      `runtime.connect`, `tabs.connect`, `i18n.getMessage`, `i18n.getUILanguage`, `menus.create`,
+///      and `webRequest.*.addListener`/`removeListener`).
+///   3. `globalThis.__webext_dispatch_event(packetJson)` — called by the host to deliver events;
+///      returns a JSON-serializable value (or Promise) when listeners return a decision (e.g.
+///      `webRequest` blocking `{ cancel: true }` or `runtime.onMessage` reply).
+///
+/// - **Trusted caller identity**: JS payloads only include `{ request_id, method, args }`.
+///   The host binds the trusted `CallerContext` on the Rust side.
 pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
-    let caller_json = serde_json::to_string(&config.caller).unwrap_or_else(|_| "{}".to_owned());
     let ext_id_json =
-        serde_json::to_string(config.caller.extension_id.as_str()).unwrap_or_else(|_| "\"\"".to_owned());
+        serde_json::to_string(config.extension_id.as_str()).unwrap_or_else(|_| "\"\"".to_owned());
     let scheme_json =
         serde_json::to_string(&config.extension_url_scheme).unwrap_or_else(|_| "\"webext\"".to_owned());
+    let locale_json =
+        serde_json::to_string(&config.ui_locale).unwrap_or_else(|_| "\"en-US\"".to_owned());
+    let manifest_json =
+        serde_json::to_string(&config.manifest_raw).unwrap_or_else(|_| "{}".to_owned());
     let expose_chrome = if config.expose_chrome_alias {
         "true"
     } else {
@@ -46,47 +66,87 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
     format!(
         r#"(function (global) {{
   "use strict";
-  const CALLER = {caller_json};
   const EXT_ID = {ext_id_json};
   const SCHEME = {scheme_json};
+  const INITIAL_UI_LOCALE = {locale_json};
+  const INITIAL_MANIFEST_JSON = {manifest_json};
+
   let nextReqId = 1;
+  let nextClientPortId = 1;
+  let nextWebRequestListenerId = 1;
+  let nextMenuClientId = 1;
   const pending = new Map();
   const eventListeners = new Map();
+  const webRequestListeners = new Map(); // listenerId -> {{ fn, stage }}
+  const webRequestFnToId = new Map();    // stage -> Map<fn, listenerId>
   const ports = new Map();
 
   let lastError = null;
+
+  function makeRpcPayload(request_id, method, args) {{
+    return JSON.stringify({{
+      request_id,
+      method,
+      args: args === undefined ? null : args
+    }});
+  }}
 
   function invoke(method, args) {{
     return new Promise((resolve, reject) => {{
       const request_id = nextReqId++;
       pending.set(request_id, {{ resolve, reject }});
-      const payload = JSON.stringify({{
-        request_id,
-        method,
-        args: args === undefined ? null : args,
-        caller: CALLER
-      }});
+      const payload = makeRpcPayload(request_id, method, args);
       if (typeof global.__webext_invoke !== "function") {{
         pending.delete(request_id);
         reject(new Error("webext-rs host bridge __webext_invoke is not installed"));
         return;
       }}
-      const maybeResp = global.__webext_invoke(payload);
-      if (typeof maybeResp === "string") {{
-        global.__webext_resolve(maybeResp);
-      }} else if (maybeResp && typeof maybeResp.then === "function") {{
-        maybeResp.then(
-          (resp) => {{ if (typeof resp === "string") global.__webext_resolve(resp); }},
-          (err) => {{
-            const entry = pending.get(request_id);
-            if (entry) {{
-              pending.delete(request_id);
-              entry.reject(err);
+      try {{
+        const maybeResp = global.__webext_invoke(payload);
+        if (typeof maybeResp === "string") {{
+          global.__webext_resolve(maybeResp);
+        }} else if (maybeResp && typeof maybeResp.then === "function") {{
+          maybeResp.then(
+            (resp) => {{ if (typeof resp === "string") global.__webext_resolve(resp); }},
+            (err) => {{
+              const entry = pending.get(request_id);
+              if (entry) {{
+                pending.delete(request_id);
+                entry.reject(err);
+              }}
             }}
-          }}
-        );
+          );
+        }}
+      }} catch (err) {{
+        pending.delete(request_id);
+        reject(err);
       }}
     }});
+  }}
+
+  function invokeSync(method, args) {{
+    if (typeof global.__webext_invoke_sync !== "function") {{
+      return {{ supported: false }};
+    }}
+    const request_id = nextReqId++;
+    const payload = makeRpcPayload(request_id, method, args);
+    const respJson = global.__webext_invoke_sync(payload);
+    const resp = typeof respJson === "string" ? JSON.parse(respJson) : respJson;
+    if (resp && resp.error) {{
+      const err = new Error(resp.error.message || "WebExtension RPC error");
+      err.code = resp.error.code;
+      throw err;
+    }}
+    return {{ supported: true, result: resp ? resp.result : undefined }};
+  }}
+
+  function notifyHostFireAndForget(method, args) {{
+    if (typeof global.__webext_invoke_sync === "function") {{
+      try {{ invokeSync(method, args); return; }} catch (_) {{ /* surface on real calls */ }}
+    }}
+    if (typeof global.__webext_invoke === "function") {{
+      invoke(method, args).catch(() => {{}});
+    }}
   }}
 
   global.__webext_resolve = function (responseJson) {{
@@ -103,17 +163,26 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
     }}
   }};
 
-  function makeEvent(eventName) {{
+  function makeEvent(eventName, syncWithHost) {{
     if (!eventListeners.has(eventName)) {{
       eventListeners.set(eventName, new Set());
     }}
     const set = eventListeners.get(eventName);
+    const shouldSync = syncWithHost !== false;
     return {{
       addListener(fn) {{
-        if (typeof fn === "function") set.add(fn);
+        if (typeof fn !== "function") return;
+        const wasEmpty = set.size === 0;
+        set.add(fn);
+        if (shouldSync && wasEmpty) {{
+          notifyHostFireAndForget("__events.addListener", {{ event: eventName }});
+        }}
       }},
       removeListener(fn) {{
-        set.delete(fn);
+        const deleted = set.delete(fn);
+        if (shouldSync && deleted && set.size === 0) {{
+          notifyHostFireAndForget("__events.removeListener", {{ event: eventName }});
+        }}
       }},
       hasListener(fn) {{
         return set.has(fn);
@@ -124,20 +193,68 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
     }};
   }}
 
+  function makeWebRequestEvent(stage) {{
+    if (!webRequestFnToId.has(stage)) {{
+      webRequestFnToId.set(stage, new Map());
+    }}
+    const fnMap = webRequestFnToId.get(stage);
+    return {{
+      addListener(fn, filter, extraInfoSpec) {{
+        if (typeof fn !== "function") return;
+        if (fnMap.has(fn)) return;
+        const listenerId = "wr-" + stage + "-" + (nextWebRequestListenerId++);
+        const spec = {{
+          listenerId,
+          stage,
+          filter: filter || {{ urls: ["<all_urls>"] }},
+          extraInfoSpec: Array.isArray(extraInfoSpec) ? extraInfoSpec : []
+        }};
+        const sync = invokeSync("webRequest.addListener", spec);
+        if (!sync.supported) {{
+          invoke("webRequest.addListener", spec).catch(() => {{}});
+        }}
+        fnMap.set(fn, listenerId);
+        webRequestListeners.set(listenerId, {{ fn, stage }});
+      }},
+      removeListener(fn) {{
+        const listenerId = fnMap.get(fn);
+        if (!listenerId) return;
+        fnMap.delete(fn);
+        webRequestListeners.delete(listenerId);
+        const sync = invokeSync("webRequest.removeListener", listenerId);
+        if (!sync.supported) {{
+          invoke("webRequest.removeListener", listenerId).catch(() => {{}});
+        }}
+      }},
+      hasListener(fn) {{
+        return fnMap.has(fn);
+      }},
+      hasListeners() {{
+        return fnMap.size > 0;
+      }}
+    }};
+  }}
+
   function wrapPort(portInfo) {{
-    const onMessage = makeEvent("port.onMessage:" + portInfo.portId);
-    const onDisconnect = makeEvent("port.onDisconnect:" + portInfo.portId);
+    const onMessage = makeEvent("port.onMessage:" + portInfo.portId, false);
+    const onDisconnect = makeEvent("port.onDisconnect:" + portInfo.portId, false);
     const port = {{
-      name: portInfo.name,
+      name: portInfo.name || "",
       sender: portInfo.sender || undefined,
       onMessage,
       onDisconnect,
       postMessage(msg) {{
-        invoke("runtime.portPostMessage", {{ portId: portInfo.portId, message: msg }});
+        const sync = invokeSync("runtime.portPostMessage", {{ portId: portInfo.portId, message: msg }});
+        if (!sync.supported) {{
+          invoke("runtime.portPostMessage", {{ portId: portInfo.portId, message: msg }}).catch(() => {{}});
+        }}
       }},
       disconnect() {{
         ports.delete(portInfo.portId);
-        invoke("runtime.portDisconnect", {{ portId: portInfo.portId }});
+        const sync = invokeSync("runtime.portDisconnect", {{ portId: portInfo.portId }});
+        if (!sync.supported) {{
+          invoke("runtime.portDisconnect", {{ portId: portInfo.portId }}).catch(() => {{}});
+        }}
       }}
     }};
     ports.set(portInfo.portId, port);
@@ -147,33 +264,66 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
   global.__webext_dispatch_event = function (packetJson) {{
     const pkt = typeof packetJson === "string" ? JSON.parse(packetJson) : packetJson;
     const args = Array.isArray(pkt.args) ? pkt.args : [];
-    if (pkt.event === "runtime.onConnect" && args[0] && args[0].portId) {{
+
+    // webRequest listener dispatch — propagates BlockingResponse return value back to host!
+    if (typeof pkt.event === "string" && pkt.event.startsWith("webRequest.")) {{
+      const details = args[0];
+      const meta = args[1] && typeof args[1] === "object" ? args[1] : null;
+      if (meta && meta.listenerId) {{
+        const rec = webRequestListeners.get(meta.listenerId);
+        if (!rec) return null;
+        const ret = rec.fn(details);
+        return ret === undefined ? null : ret;
+      }}
+      // Fallback: invoke all listeners registered for this stage
+      const stage = pkt.event.slice("webRequest.".length);
+      const fnMap = webRequestFnToId.get(stage);
+      if (!fnMap) return null;
+      let result = null;
+      for (const fn of fnMap.keys()) {{
+        const ret = fn(details);
+        if (ret && typeof ret === "object") result = ret;
+      }}
+      return result;
+    }}
+
+    if ((pkt.event === "runtime.onConnect" || pkt.event === "runtime.onConnectExternal") && args[0] && args[0].portId) {{
       const port = wrapPort(args[0]);
-      const set = eventListeners.get("runtime.onConnect");
+      const set = eventListeners.get(pkt.event);
       if (set) for (const fn of set) fn(port);
-      return;
+      return null;
     }}
     if (pkt.event === "runtime.onPortMessage" && args[0] && args[0].portId) {{
       const set = eventListeners.get("port.onMessage:" + args[0].portId);
       if (set) for (const fn of set) fn(args[0].message, ports.get(args[0].portId));
-      return;
+      return null;
     }}
     if (pkt.event === "runtime.onPortDisconnect" && args[0] && args[0].portId) {{
       const port = ports.get(args[0].portId);
       ports.delete(args[0].portId);
       const set = eventListeners.get("port.onDisconnect:" + args[0].portId);
       if (set) for (const fn of set) fn(port);
-      return;
+      return null;
     }}
     if ((pkt.event === "runtime.onMessage" || pkt.event === "runtime.onMessageExternal") && args.length >= 2) {{
       const set = eventListeners.get(pkt.event);
       const meta = args[2] && typeof args[2] === "object" ? args[2] : null;
       const messageId = meta && typeof meta.messageId === "number" ? meta.messageId : null;
       let responded = false;
+      let syncReply = undefined;
+      let syncError = undefined;
+      let inSyncDispatch = true;
       const sendResponse = (response) => {{
-        if (responded || messageId === null) return;
+        if (responded) return;
         responded = true;
-        invoke("runtime.messageResponse", {{ messageId, response: response === undefined ? null : response }});
+        if (inSyncDispatch) {{
+          syncReply = response === undefined ? null : response;
+        }} else if (messageId !== null) {{
+          notifyHostFireAndForget("runtime.messageResponse", {{
+            messageId,
+            response: response === undefined ? null : response
+          }});
+        }}
       }};
       let keptOpen = false;
       if (set) {{
@@ -187,9 +337,14 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
               ret.then(
                 (val) => sendResponse(val),
                 (err) => {{
-                  if (!responded && messageId !== null) {{
+                  if (!responded) {{
                     responded = true;
-                    invoke("runtime.messageResponse", {{ messageId, error: String(err && err.message ? err.message : err) }});
+                    const msg = String(err && err.message ? err.message : err);
+                    if (inSyncDispatch) {{
+                      syncError = msg;
+                    }} else if (messageId !== null) {{
+                      notifyHostFireAndForget("runtime.messageResponse", {{ messageId, error: msg }});
+                    }}
                   }}
                 }}
               );
@@ -199,13 +354,15 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
           }}
         }}
       }}
-      if (!keptOpen && !responded && messageId !== null) {{
-        sendResponse(null);
-      }}
-      return;
+      inSyncDispatch = false;
+      if (syncError !== undefined) return {{ __webext_error: syncError }};
+      if (responded) return {{ __webext_reply: syncReply }};
+      if (keptOpen) return {{ __webext_pending: true }};
+      return {{ __webext_no_reply: true }};
     }}
+
     const set = eventListeners.get(pkt.event);
-    if (!set) return;
+    if (!set) return null;
     for (const fn of set) {{
       try {{
         fn(...args);
@@ -213,7 +370,13 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
         if (typeof console !== "undefined" && console.error) console.error(e);
       }}
     }}
+    return null;
   }};
+
+  function markSync(fn) {{
+    fn.__webext_sync = true;
+    return fn;
+  }}
 
   function makeStorageArea(area) {{
     return {{
@@ -245,7 +408,30 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
 
   function makeMenusNamespace(prefix) {{
     return {{
-      create(props) {{ return invoke(prefix + ".create", props); }},
+      create: markSync(function (props, callback) {{
+        const p = Object.assign({{}}, props || {{}});
+        if (p.id === undefined || p.id === null) {{
+          p.id = "menu-" + (nextMenuClientId++);
+        }}
+        const sync = invokeSync(prefix + ".create", p);
+        if (sync.supported) {{
+          if (typeof callback === "function") {{
+            Promise.resolve().then(() => callback());
+          }}
+          return sync.result;
+        }}
+        invoke(prefix + ".create", p).then(
+          () => {{ if (typeof callback === "function") callback(); }},
+          (err) => {{
+            if (typeof callback === "function") {{
+              lastError = {{ message: err.message }};
+              callback();
+              lastError = null;
+            }}
+          }}
+        );
+        return p.id;
+      }}),
       update(id, props) {{ return invoke(prefix + ".update", {{ id, updateProperties: props }}); }},
       remove(id) {{ return invoke(prefix + ".remove", id); }},
       removeAll() {{ return invoke(prefix + ".removeAll", null); }},
@@ -257,11 +443,17 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
     runtime: {{
       id: EXT_ID,
       get lastError() {{ return lastError; }},
-      getURL(path) {{
+      getURL: markSync(function (path) {{
         const clean = String(path || "").replace(/^\/+/, "");
         return SCHEME + "://" + EXT_ID + "/" + clean;
-      }},
-      getManifest() {{ return invoke("runtime.getManifest", null); }},
+      }}),
+      getManifest: markSync(function () {{
+        const sync = invokeSync("runtime.getManifest", null);
+        if (sync.supported) {{
+          return sync.result;
+        }}
+        return JSON.parse(JSON.stringify(INITIAL_MANIFEST_JSON));
+      }}),
       getPlatformInfo() {{ return invoke("runtime.getPlatformInfo", null); }},
       getBrowserInfo() {{ return invoke("runtime.getBrowserInfo", null); }},
       openOptionsPage() {{ return invoke("runtime.openOptionsPage", null); }},
@@ -275,17 +467,30 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
       sendNativeMessage(application, message) {{
         return invoke("runtime.sendNativeMessage", {{ application, message }});
       }},
-      connect(extOrInfo, maybeInfo) {{
-        const args = typeof extOrInfo === "string"
-          ? {{ extensionId: extOrInfo, connectInfo: maybeInfo || {{}} }}
-          : {{ connectInfo: extOrInfo || {{}} }};
-        const pendingPort = invoke("runtime.connect", args).then(wrapPort);
-        return pendingPort;
-      }},
+      connect: markSync(function (extOrInfo, maybeInfo) {{
+        const info = typeof extOrInfo === "string" ? (maybeInfo || {{}}) : (extOrInfo || {{}});
+        const targetExt = typeof extOrInfo === "string" ? extOrInfo : undefined;
+        const clientPortId = "cport-" + EXT_ID + "-" + (nextClientPortId++);
+        const args = {{
+          extensionId: targetExt,
+          portId: clientPortId,
+          connectInfo: info
+        }};
+        const sync = invokeSync("runtime.connect", args);
+        if (sync.supported && sync.result && sync.result.portId) {{
+          return wrapPort(sync.result);
+        }}
+        // Async fallback: return a live synchronous Port immediately backed by clientPortId
+        const port = wrapPort({{ portId: clientPortId, name: info.name || "" }});
+        invoke("runtime.connect", args).catch(() => {{}});
+        return port;
+      }}),
       onInstalled: makeEvent("runtime.onInstalled"),
       onStartup: makeEvent("runtime.onStartup"),
       onMessage: makeEvent("runtime.onMessage"),
-      onConnect: makeEvent("runtime.onConnect")
+      onMessageExternal: makeEvent("runtime.onMessageExternal"),
+      onConnect: makeEvent("runtime.onConnect"),
+      onConnectExternal: makeEvent("runtime.onConnectExternal")
     }},
     storage: {{
       local: makeStorageArea("local"),
@@ -303,11 +508,21 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
       onRemoved: makeEvent("permissions.onRemoved")
     }},
     i18n: {{
-      getMessage(messageName, substitutions) {{
-        const subs = substitutions === undefined ? [] : (Array.isArray(substitutions) ? substitutions : [String(substitutions)]);
-        return invoke("i18n.getMessage", {{ messageName, substitutions: subs }});
-      }},
-      getUILanguage() {{ return invoke("i18n.getUILanguage", null); }},
+      getMessage: markSync(function (messageName, substitutions) {{
+        const subs = substitutions === undefined ? [] : (Array.isArray(substitutions) ? substitutions.map(String) : [String(substitutions)]);
+        const sync = invokeSync("i18n.getMessage", {{ messageName, substitutions: subs }});
+        if (sync.supported) {{
+          return typeof sync.result === "string" ? sync.result : "";
+        }}
+        return "";
+      }}),
+      getUILanguage: markSync(function () {{
+        const sync = invokeSync("i18n.getUILanguage", null);
+        if (sync.supported && typeof sync.result === "string") {{
+          return sync.result;
+        }}
+        return INITIAL_UI_LOCALE;
+      }}),
       getAcceptLanguages() {{ return invoke("i18n.getAcceptLanguages", null); }}
     }},
     tabs: {{
@@ -319,7 +534,18 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
       reload(tabId, props) {{ return invoke("tabs.reload", {{ tabId, reloadProperties: props || {{}} }}); }},
       duplicate(tabId) {{ return invoke("tabs.duplicate", tabId); }},
       sendMessage(tabId, message, options) {{ return invoke("tabs.sendMessage", {{ tabId, message, options: options || {{}}, expectResponse: true }}); }},
-      connect(tabId, connectInfo) {{ return invoke("tabs.connect", {{ tabId, connectInfo: connectInfo || {{}} }}).then(wrapPort); }},
+      connect: markSync(function (tabId, connectInfo) {{
+        const info = connectInfo || {{}};
+        const clientPortId = "tport-" + EXT_ID + "-" + (nextClientPortId++);
+        const args = {{ tabId, portId: clientPortId, connectInfo: info }};
+        const sync = invokeSync("tabs.connect", args);
+        if (sync.supported && sync.result && sync.result.portId) {{
+          return wrapPort(sync.result);
+        }}
+        const port = wrapPort({{ portId: clientPortId, name: info.name || "" }});
+        invoke("tabs.connect", args).catch(() => {{}});
+        return port;
+      }}),
       executeScript(tabId, details) {{ return invoke("tabs.executeScript", {{ tabId, details }}); }},
       insertCSS(tabId, details) {{ return invoke("tabs.insertCSS", {{ tabId, details }}); }},
       onCreated: makeEvent("tabs.onCreated"),
@@ -375,10 +601,15 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
     }},
     webRequest: {{
       handlerBehaviorChanged() {{ return invoke("webRequest.handlerBehaviorChanged", null); }},
-      onBeforeRequest: makeEvent("webRequest.onBeforeRequest"),
-      onBeforeSendHeaders: makeEvent("webRequest.onBeforeSendHeaders"),
-      onHeadersReceived: makeEvent("webRequest.onHeadersReceived"),
-      onCompleted: makeEvent("webRequest.onCompleted")
+      onBeforeRequest: makeWebRequestEvent("onBeforeRequest"),
+      onBeforeSendHeaders: makeWebRequestEvent("onBeforeSendHeaders"),
+      onSendHeaders: makeWebRequestEvent("onSendHeaders"),
+      onHeadersReceived: makeWebRequestEvent("onHeadersReceived"),
+      onAuthRequired: makeWebRequestEvent("onAuthRequired"),
+      onBeforeRedirect: makeWebRequestEvent("onBeforeRedirect"),
+      onResponseStarted: makeWebRequestEvent("onResponseStarted"),
+      onCompleted: makeWebRequestEvent("onCompleted"),
+      onErrorOccurred: makeWebRequestEvent("onErrorOccurred")
     }},
     declarativeNetRequest: {{
       updateDynamicRules(options) {{ return invoke("declarativeNetRequest.updateDynamicRules", options); }},
@@ -478,6 +709,9 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
       get(obj, prop) {{
         const val = obj[prop];
         if (typeof val === "function") {{
+          if (val.__webext_sync) {{
+            return val.bind(obj);
+          }}
           return function (...args) {{
             const last = args[args.length - 1];
             if (typeof last === "function") {{

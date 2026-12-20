@@ -3,8 +3,8 @@ use webext_core::api::side_panel::{OpenSidePanelOptions, SidePanelBehavior, Side
 use webext_core::{ExtensionId, TabId, WebExtResult};
 
 /// Browser engine interface for MV3 `sidePanel.*`.
-#[async_trait]
-pub trait SidePanelHost: Send + Sync {
+#[async_trait(?Send)]
+pub trait SidePanelHost {
     async fn set_options(
         &self,
         extension_id: &ExtensionId,

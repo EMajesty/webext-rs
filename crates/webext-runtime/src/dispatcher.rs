@@ -40,6 +40,7 @@ impl<'a, H: BrowserHost> RpcDispatcher<'a, H> {
             })?;
 
         match namespace {
+            "__events" => handlers::core::dispatch_events(self, &ext, &req.caller, rest, req.args),
             "runtime" => handlers::core::dispatch_runtime(self, &ext, &req.caller, rest, req.args).await,
             "storage" => handlers::core::dispatch_storage(self, &ext, &req.caller, rest, req.args).await,
             "permissions" => {
@@ -62,7 +63,8 @@ impl<'a, H: BrowserHost> RpcDispatcher<'a, H> {
                 handlers::content_net::dispatch_scripting(self, &ext, rest, req.args).await
             }
             "webRequest" => {
-                handlers::content_net::dispatch_web_request(self, &ext, rest, req.args).await
+                handlers::content_net::dispatch_web_request(self, &ext, &req.caller, rest, req.args)
+                    .await
             }
             "declarativeNetRequest" => {
                 handlers::content_net::dispatch_dnr(self, &ext, rest, req.args).await
@@ -167,7 +169,9 @@ impl<'a, H: BrowserHost> RpcDispatcher<'a, H> {
 fn is_allowed_in_content_script(method: &str) -> bool {
     matches!(
         method,
-        "runtime.getManifest"
+        "__events.addListener"
+            | "__events.removeListener"
+            | "runtime.getManifest"
             | "runtime.getURL"
             | "runtime.sendMessage"
             | "runtime.messageResponse"

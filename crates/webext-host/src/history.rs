@@ -5,8 +5,8 @@ use webext_core::api::history::{
 use webext_core::WebExtResult;
 
 /// Browser engine interface for `history.*`.
-#[async_trait]
-pub trait HistoryHost: Send + Sync {
+#[async_trait(?Send)]
+pub trait HistoryHost {
     async fn search(&self, query: HistorySearchQuery) -> WebExtResult<Vec<HistoryItem>>;
 
     async fn get_visits(&self, url: &str) -> WebExtResult<Vec<VisitItem>>;
