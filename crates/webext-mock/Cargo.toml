@@ -1,0 +1,18 @@
+[package]
+name = "webext-mock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Reference in-memory mock browser engine implementation and end-to-end test suite for webext-rs"
+
+[dependencies]
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+webext-core.workspace = true
+webext-host.workspace = true
+webext-runtime.workspace = true
+
+[dev-dependencies]
+futures-executor.workspace = true

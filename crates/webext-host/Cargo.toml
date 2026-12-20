@@ -1,0 +1,12 @@
+[package]
+name = "webext-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Async browser-engine host trait interfaces for WebExtension compatibility"
+
+[dependencies]
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+webext-core.workspace = true

@@ -1,0 +1,123 @@
+use crate::id::{FrameId, TabId};
+use serde::{Deserialize, Serialize};
+
+/// Network resource type shared across `webRequest` and `declarativeNetRequest`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceType {
+    MainFrame,
+    SubFrame,
+    Stylesheet,
+    Script,
+    Image,
+    Font,
+    Object,
+    Xmlhttprequest,
+    Ping,
+    CspReport,
+    Media,
+    Websocket,
+    Webtransport,
+    Webbundle,
+    Other,
+}
+
+/// HTTP header name/value pair (`webRequest.HttpHeaders`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HttpHeader {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binary_value: Option<Vec<u8>>,
+}
+
+/// Lifecycle stage of an HTTP request in `webRequest`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WebRequestStage {
+    OnBeforeRequest,
+    OnBeforeSendHeaders,
+    OnSendHeaders,
+    OnHeadersReceived,
+    OnAuthRequired,
+    OnBeforeRedirect,
+    OnResponseStarted,
+    OnCompleted,
+    OnErrorOccurred,
+}
+
+/// Filter passed when registering a `webRequest` listener (`webRequest.RequestFilter`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestFilter {
+    pub urls: Vec<String>,
+    #[serde(default)]
+    pub types: Option<Vec<ResourceType>>,
+    #[serde(default)]
+    pub tab_id: Option<TabId>,
+    #[serde(default)]
+    pub window_id: Option<crate::id::WindowId>,
+}
+
+/// Request metadata provided to `webRequest` listeners and DNR evaluation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebRequestDetails {
+    pub request_id: String,
+    pub url: String,
+    pub method: String,
+    #[serde(default = "default_frame")]
+    pub frame_id: FrameId,
+    #[serde(default = "default_parent_frame")]
+    pub parent_frame_id: FrameId,
+    #[serde(default = "default_tab")]
+    pub tab_id: TabId,
+    #[serde(rename = "type")]
+    pub resource_type: ResourceType,
+    pub time_stamp: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initiator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_headers: Option<Vec<HttpHeader>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_headers: Option<Vec<HttpHeader>>,
+}
+
+fn default_frame() -> FrameId {
+    FrameId::TOP_LEVEL
+}
+fn default_parent_frame() -> FrameId {
+    FrameId(-1)
+}
+fn default_tab() -> TabId {
+    TabId::NONE
+}
+
+/// Blocking response returned from a `webRequest` listener (`webRequest.BlockingResponse`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockingResponse {
+    #[serde(default)]
+    pub cancel: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_headers: Option<Vec<HttpHeader>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_headers: Option<Vec<HttpHeader>>,
+}
+
+/// Registration record sent to the browser engine's `WebRequestHost`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebRequestListenerSpec {
+    pub listener_id: String,
+    pub stage: WebRequestStage,
+    pub filter: RequestFilter,
+    #[serde(default)]
+    pub extra_info_spec: Vec<String>,
+}

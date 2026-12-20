@@ -1,0 +1,29 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/webext-core",
+    "crates/webext-host",
+    "crates/webext-runtime",
+    "crates/webext-mock",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/EMajesty/webext-rs"
+description = "Engine-agnostic WebExtension (MV2/MV3) compatibility layer in Rust"
+
+[workspace.dependencies]
+async-trait = "0.1"
+futures-executor = "0.3"
+regex = "1"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+url = { version = "2.5", features = ["serde"] }
+
+webext-core = { path = "crates/webext-core" }
+webext-host = { path = "crates/webext-host" }
+webext-runtime = { path = "crates/webext-runtime" }
+webext-mock = { path = "crates/webext-mock" }

@@ -1,0 +1,13 @@
+pub mod action;
+pub mod alarms;
+pub mod bookmarks;
+pub mod cookies;
+pub mod dnr;
+pub mod history;
+pub mod menus;
+pub mod runtime;
+pub mod scripting;
+pub mod storage;
+pub mod tabs;
+pub mod web_request;
+pub mod windows;
