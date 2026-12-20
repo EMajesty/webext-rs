@@ -11,7 +11,17 @@ use webext_core::{
 #[derive(Debug, Clone)]
 pub struct RegisteredWebRequestListener {
     pub context_id: ContextId,
+    /// Listener ID generated inside the owning JS realm.
+    pub local_listener_id: String,
+    /// Globally unique host-scoped listener ID passed to [`webext_host::WebRequestHost`].
+    pub host_listener_id: String,
     pub spec: WebRequestListenerSpec,
+}
+
+/// Builds a globally unique host listener ID combining `(context_id, local_listener_id)`
+/// so independent JS realms can never collide in `WebRequestHost`.
+pub fn scoped_web_request_listener_id(context_id: &ContextId, local_listener_id: &str) -> String {
+    format!("{}::{local_listener_id}", context_id.as_str())
 }
 
 /// Lifecycle state of an installed WebExtension.
@@ -56,8 +66,8 @@ pub struct LoadedExtension {
     pub dnr_dynamic_rules: HashMap<RuleId, DnrRule>,
     /// Session-scoped DNR rules (cleared on browser restart).
     pub dnr_session_rules: HashMap<RuleId, DnrRule>,
-    /// Registered `webRequest` listeners keyed by listener ID (with owning JS context).
-    pub web_request_listeners: HashMap<String, RegisteredWebRequestListener>,
+    /// Registered `webRequest` listeners keyed by `(owning_context_id, local_listener_id)`.
+    pub web_request_listeners: HashMap<(ContextId, String), RegisteredWebRequestListener>,
     /// Tabs temporarily granted host access via `activeTab` user gesture.
     pub active_tab_grants: HashSet<TabId>,
 }

@@ -53,6 +53,7 @@ pub struct ExtensionManager<H: BrowserHost> {
     pub(crate) events: RwLock<EventRouter>,
     pub(crate) messaging: RwLock<MessagingHub>,
     next_id_seq: AtomicU64,
+    next_realm_nonce: AtomicU64,
 }
 
 impl<H: BrowserHost> ExtensionManager<H> {
@@ -63,6 +64,7 @@ impl<H: BrowserHost> ExtensionManager<H> {
             events: RwLock::new(EventRouter::new()),
             messaging: RwLock::new(MessagingHub::new()),
             next_id_seq: AtomicU64::new(1),
+            next_realm_nonce: AtomicU64::new(1),
         }
     }
 
@@ -257,13 +259,64 @@ impl<H: BrowserHost> ExtensionManager<H> {
         Ok(())
     }
 
-    pub async fn uninstall(&self, ext_id: &ExtensionId) -> WebExtResult<()> {
-        let removed = self.extensions.write().unwrap().remove(ext_id);
-        if removed.is_none() {
-            return Err(WebExtError::ExtensionNotFound(ext_id.to_string()));
-        }
+    /// Disables an extension and cleans up all live host registrations (`webRequest` listeners,
+    /// `EventRouter` subscriptions, active `Port`s, offscreen document).
+    pub async fn disable_and_cleanup(&self, ext_id: &ExtensionId) -> WebExtResult<()> {
+        let removed_wr: Vec<String> = {
+            let mut map = self.extensions.write().unwrap();
+            let ext = map
+                .get_mut(ext_id)
+                .ok_or_else(|| WebExtError::ExtensionNotFound(ext_id.to_string()))?;
+            ext.state = ExtensionState::Disabled;
+            ext.active_tab_grants.clear();
+            ext.web_request_listeners
+                .drain()
+                .map(|(_, reg)| reg.host_listener_id)
+                .collect()
+        };
         self.events.write().unwrap().remove_extension(ext_id);
         self.messaging.write().unwrap().remove_extension(ext_id);
+        if let Some(wr) = self.host.web_request() {
+            for host_id in removed_wr {
+                let _ = wr.remove_listener(ext_id, &host_id).await;
+            }
+        }
+        if let Some(off) = self.host.offscreen() {
+            let _ = off.close_document(ext_id).await;
+        }
+        Ok(())
+    }
+
+    pub async fn uninstall(&self, ext_id: &ExtensionId) -> WebExtResult<()> {
+        let removed = self.extensions.write().unwrap().remove(ext_id);
+        let Some(ext) = removed else {
+            return Err(WebExtError::ExtensionNotFound(ext_id.to_string()));
+        };
+        self.events.write().unwrap().remove_extension(ext_id);
+        self.messaging.write().unwrap().remove_extension(ext_id);
+        if let Some(wr) = self.host.web_request() {
+            for reg in ext.web_request_listeners.values() {
+                let _ = wr.remove_listener(ext_id, &reg.host_listener_id).await;
+            }
+        }
+        if let Some(scripting) = self.host.scripting() {
+            let _ = scripting
+                .unregister_content_scripts(
+                    ext_id,
+                    webext_core::api::scripting::ContentScriptFilter::default(),
+                )
+                .await;
+        }
+        if let Some(off) = self.host.offscreen() {
+            let _ = off.close_document(ext_id).await;
+        }
+        if let Some(notifs) = self.host.notifications() {
+            if let Ok(ids) = notifs.get_all(ext_id).await {
+                for id in ids {
+                    let _ = notifs.clear(ext_id, &id).await;
+                }
+            }
+        }
         if let Some(menus) = self.host.menus() {
             let _ = menus.remove_all(ext_id).await;
         }
@@ -319,14 +372,125 @@ impl<H: BrowserHost> ExtensionManager<H> {
             .get_extension(&caller.extension_id)
             .map(|e| e.manifest.raw)
             .unwrap_or_else(|| json!({}));
+        let realm_nonce = self.next_realm_nonce.fetch_add(1, Ordering::Relaxed);
         let cfg = JsBridgeConfig {
             extension_id: caller.extension_id,
             extension_url_scheme: self.host.runtime().extension_url_scheme().to_owned(),
             ui_locale: self.host.runtime().ui_locale(),
             manifest_raw,
+            realm_nonce,
             expose_chrome_alias: true,
         };
         generate_js_bridge_shim(&cfg)
+    }
+
+    /// Synchronous, non-blocking fast-path for pure in-memory WebExtension RPCs
+    /// (`runtime.getManifest`, `runtime.getURL`, `i18n.getMessage`, `i18n.getUILanguage`,
+    /// `__events.addListener`, `__events.removeListener`).
+    ///
+    /// Returns `Some(RpcResponse)` when the method can be completed synchronously without touching
+    /// any async `BrowserHost` trait, or `None` when async dispatch is required.
+    pub fn try_dispatch_sync_untrusted(
+        &self,
+        trusted_caller: &CallerContext,
+        call: &UntrustedRpcCall,
+    ) -> Option<RpcResponse> {
+        let req_id = call.request_id;
+        let ext = match self.get_extension(&trusted_caller.extension_id) {
+            Some(e) if e.is_enabled() => e,
+            Some(_) => {
+                return Some(RpcResponse::err(
+                    req_id,
+                    &WebExtError::ExtensionDisabled(trusted_caller.extension_id.to_string()),
+                ));
+            }
+            None => {
+                return Some(RpcResponse::err(
+                    req_id,
+                    &WebExtError::ExtensionNotFound(trusted_caller.extension_id.to_string()),
+                ));
+            }
+        };
+
+        let result: WebExtResult<Value> = match call.method.as_str() {
+            "runtime.getManifest" => Ok(ext.manifest.raw),
+            "runtime.getURL" => match serde_json::from_value::<String>(call.args.clone()) {
+                Ok(path) => Ok(json!(self.extension_url(&ext.id, &path))),
+                Err(e) => Err(WebExtError::invalid_args("runtime.getURL", e.to_string())),
+            },
+            "i18n.getUILanguage" => Ok(json!(self.host.runtime().ui_locale())),
+            "i18n.getMessage" => {
+                #[derive(serde::Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct GetMsgArgs {
+                    message_name: String,
+                    #[serde(default)]
+                    substitutions: Vec<String>,
+                }
+                match serde_json::from_value::<GetMsgArgs>(call.args.clone()) {
+                    Ok(parsed) => {
+                        let ui_locale = self.host.runtime().ui_locale();
+                        let text = ext
+                            .locales
+                            .get_message(
+                                &parsed.message_name,
+                                &parsed.substitutions,
+                                &ui_locale,
+                                ext.id.as_str(),
+                            )
+                            .unwrap_or_default();
+                        Ok(json!(text))
+                    }
+                    Err(e) => Err(WebExtError::invalid_args("i18n.getMessage", e.to_string())),
+                }
+            }
+            "__events.addListener" => {
+                #[derive(serde::Deserialize)]
+                struct Args {
+                    event: String,
+                }
+                match serde_json::from_value::<Args>(call.args.clone()) {
+                    Ok(parsed) => {
+                        self.register_event_listener(
+                            ext.id.clone(),
+                            trusted_caller.context_id.clone(),
+                            parsed.event,
+                        );
+                        Ok(Value::Null)
+                    }
+                    Err(e) => Err(WebExtError::invalid_args(
+                        "__events.addListener",
+                        e.to_string(),
+                    )),
+                }
+            }
+            "__events.removeListener" => {
+                #[derive(serde::Deserialize)]
+                struct Args {
+                    event: String,
+                }
+                match serde_json::from_value::<Args>(call.args.clone()) {
+                    Ok(parsed) => {
+                        self.events.write().unwrap().unsubscribe(
+                            &ext.id,
+                            &trusted_caller.context_id,
+                            &parsed.event,
+                        );
+                        Ok(Value::Null)
+                    }
+                    Err(e) => Err(WebExtError::invalid_args(
+                        "__events.removeListener",
+                        e.to_string(),
+                    )),
+                }
+            }
+            _ => return None,
+        };
+
+        Some(match result {
+            Ok(v) => RpcResponse::ok(req_id, v),
+            Err(e) => RpcResponse::err(req_id, &e),
+        })
     }
 
     /// Dispatches an untrusted RPC call originating from a JS realm using the **host-bound**
@@ -375,27 +539,30 @@ impl<H: BrowserHost> ExtensionManager<H> {
             .unwrap()
             .remove_context(ext_id, context_id);
 
-        // Remove webRequest listeners owned by this context
+        // Remove webRequest listeners owned by this context ONLY
         let removed_wr: Vec<String> = {
             let mut map = self.extensions.write().unwrap();
             if let Some(ext) = map.get_mut(ext_id) {
-                let ids: Vec<String> = ext
+                let keys: Vec<(ContextId, String)> = ext
                     .web_request_listeners
-                    .iter()
-                    .filter(|(_, l)| &l.context_id == context_id)
-                    .map(|(id, _)| id.clone())
+                    .keys()
+                    .filter(|(ctx, _)| ctx == context_id)
+                    .cloned()
                     .collect();
-                for id in &ids {
-                    ext.web_request_listeners.remove(id);
+                let mut host_ids = Vec::with_capacity(keys.len());
+                for key in keys {
+                    if let Some(reg) = ext.web_request_listeners.remove(&key) {
+                        host_ids.push(reg.host_listener_id);
+                    }
                 }
-                ids
+                host_ids
             } else {
                 Vec::new()
             }
         };
         if let Some(wr) = self.host.web_request() {
-            for lid in removed_wr {
-                let _ = wr.remove_listener(ext_id, &lid).await;
+            for host_id in removed_wr {
+                let _ = wr.remove_listener(ext_id, &host_id).await;
             }
         }
 
@@ -601,7 +768,7 @@ impl<H: BrowserHost> ExtensionManager<H> {
                 event_name,
                 vec![
                     json!(details),
-                    json!({ "listenerId": reg.spec.listener_id, "blocking": is_blocking }),
+                    json!({ "listenerId": reg.local_listener_id, "blocking": is_blocking }),
                 ],
             );
             if is_blocking {

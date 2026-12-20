@@ -12,6 +12,8 @@ pub struct JsBridgeConfig {
     pub extension_url_scheme: String,
     pub ui_locale: String,
     pub manifest_raw: Value,
+    /// Unique per-realm numeric nonce used to prevent client-allocated port/menu ID collisions across realms.
+    pub realm_nonce: u64,
     /// Expose both `globalThis.browser` (Promise-based) and `globalThis.chrome` (callback + Promise).
     pub expose_chrome_alias: bool,
 }
@@ -23,6 +25,7 @@ impl JsBridgeConfig {
             extension_url_scheme: extension_url_scheme.into(),
             ui_locale: "en-US".to_owned(),
             manifest_raw: Value::Object(Default::default()),
+            realm_nonce: 1,
             expose_chrome_alias: true,
         }
     }
@@ -62,6 +65,7 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
     } else {
         "false"
     };
+    let realm_nonce = config.realm_nonce;
 
     format!(
         r#"(function (global) {{
@@ -70,6 +74,7 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
   const SCHEME = {scheme_json};
   const INITIAL_UI_LOCALE = {locale_json};
   const INITIAL_MANIFEST_JSON = {manifest_json};
+  const REALM_NONCE = {realm_nonce};
 
   let nextReqId = 1;
   let nextClientPortId = 1;
@@ -126,18 +131,24 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
 
   function invokeSync(method, args) {{
     if (typeof global.__webext_invoke_sync !== "function") {{
-      return {{ supported: false }};
+      return {{ supported: false, deferred: false }};
     }}
     const request_id = nextReqId++;
     const payload = makeRpcPayload(request_id, method, args);
     const respJson = global.__webext_invoke_sync(payload);
+    if (respJson === undefined || respJson === null) {{
+      return {{ supported: false, deferred: false }};
+    }}
     const resp = typeof respJson === "string" ? JSON.parse(respJson) : respJson;
+    if (resp && resp.__webext_deferred) {{
+      return {{ supported: true, deferred: true }};
+    }}
     if (resp && resp.error) {{
       const err = new Error(resp.error.message || "WebExtension RPC error");
       err.code = resp.error.code;
       throw err;
     }}
-    return {{ supported: true, result: resp ? resp.result : undefined }};
+    return {{ supported: true, deferred: false, result: resp ? resp.result : undefined }};
   }}
 
   function notifyHostFireAndForget(method, args) {{
@@ -411,14 +422,14 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
       create: markSync(function (props, callback) {{
         const p = Object.assign({{}}, props || {{}});
         if (p.id === undefined || p.id === null) {{
-          p.id = "menu-" + (nextMenuClientId++);
+          p.id = "menu-r" + REALM_NONCE + "-" + (nextMenuClientId++);
         }}
         const sync = invokeSync(prefix + ".create", p);
         if (sync.supported) {{
           if (typeof callback === "function") {{
             Promise.resolve().then(() => callback());
           }}
-          return sync.result;
+          return sync.deferred ? p.id : sync.result;
         }}
         invoke(prefix + ".create", p).then(
           () => {{ if (typeof callback === "function") callback(); }},
@@ -470,19 +481,21 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
       connect: markSync(function (extOrInfo, maybeInfo) {{
         const info = typeof extOrInfo === "string" ? (maybeInfo || {{}}) : (extOrInfo || {{}});
         const targetExt = typeof extOrInfo === "string" ? extOrInfo : undefined;
-        const clientPortId = "cport-" + EXT_ID + "-" + (nextClientPortId++);
+        const clientPortId = "cport-" + EXT_ID + "-r" + REALM_NONCE + "-" + (nextClientPortId++);
         const args = {{
           extensionId: targetExt,
           portId: clientPortId,
           connectInfo: info
         }};
         const sync = invokeSync("runtime.connect", args);
-        if (sync.supported && sync.result && sync.result.portId) {{
+        if (sync.supported && !sync.deferred && sync.result && sync.result.portId) {{
           return wrapPort(sync.result);
         }}
-        // Async fallback: return a live synchronous Port immediately backed by clientPortId
+        // Async / deferred host: return a live synchronous Port immediately backed by clientPortId
         const port = wrapPort({{ portId: clientPortId, name: info.name || "" }});
-        invoke("runtime.connect", args).catch(() => {{}});
+        if (!sync.deferred) {{
+          invoke("runtime.connect", args).catch(() => {{}});
+        }}
         return port;
       }}),
       onInstalled: makeEvent("runtime.onInstalled"),
@@ -536,14 +549,16 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
       sendMessage(tabId, message, options) {{ return invoke("tabs.sendMessage", {{ tabId, message, options: options || {{}}, expectResponse: true }}); }},
       connect: markSync(function (tabId, connectInfo) {{
         const info = connectInfo || {{}};
-        const clientPortId = "tport-" + EXT_ID + "-" + (nextClientPortId++);
+        const clientPortId = "tport-" + EXT_ID + "-r" + REALM_NONCE + "-" + (nextClientPortId++);
         const args = {{ tabId, portId: clientPortId, connectInfo: info }};
         const sync = invokeSync("tabs.connect", args);
-        if (sync.supported && sync.result && sync.result.portId) {{
+        if (sync.supported && !sync.deferred && sync.result && sync.result.portId) {{
           return wrapPort(sync.result);
         }}
         const port = wrapPort({{ portId: clientPortId, name: info.name || "" }});
-        invoke("tabs.connect", args).catch(() => {{}});
+        if (!sync.deferred) {{
+          invoke("tabs.connect", args).catch(() => {{}});
+        }}
         return port;
       }}),
       executeScript(tabId, details) {{ return invoke("tabs.executeScript", {{ tabId, details }}); }},

@@ -15,5 +15,6 @@ webext-host.workspace = true
 webext-runtime.workspace = true
 
 [dev-dependencies]
+futures-channel.workspace = true
 futures-executor.workspace = true
 webext-mock.workspace = true

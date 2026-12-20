@@ -498,14 +498,13 @@ fn real_extension_lifecycle_install_content_scripts_suspend_and_auto_wake() {
     assert_eq!(installed_state["installedReason"], "install");
 
     // 2. Inject matching declarative content script into a tab
-    let cs_realms = runner
-        .inject_content_scripts(
-            TabId(1),
-            FrameId::TOP_LEVEL,
-            "https://docs.example.test/start",
-            RunAt::DocumentEnd,
-        )
-        .unwrap();
+    let cs_realms = block_on(runner.inject_content_scripts(
+        TabId(1),
+        FrameId::TOP_LEVEL,
+        "https://docs.example.test/start",
+        RunAt::DocumentEnd,
+    ))
+    .unwrap();
     assert_eq!(cs_realms.len(), 1);
     let reply = cs_realms[0].eval_json("globalThis.csReply").unwrap();
     assert_eq!(reply["reply"], "hi from sw (Lifecycle Ext)");
@@ -685,4 +684,330 @@ fn single_threaded_non_send_rc_refcell_browser_host() {
 
     assert_eq!(res["browserName"], "SingleThreadedEngine");
     assert_eq!(res["singleThread"], true);
+}
+
+#[test]
+fn async_host_pending_dialog_never_deadlocks_single_thread() {
+    use futures_channel::oneshot;
+    use webext_core::PermissionSet;
+    use webext_host::PermissionsHost;
+
+    /// Single-threaded `!Send` host whose `permissions.request` stays `Poll::Pending`
+    /// until the host event loop on the SAME thread resolves a user dialog `oneshot`!
+    struct DelayedDialogBrowser {
+        pending_prompt: Rc<RefCell<Option<oneshot::Sender<bool>>>>,
+    }
+
+    #[async_trait(?Send)]
+    impl RuntimeHost for DelayedDialogBrowser {
+        async fn browser_info(&self) -> WebExtResult<BrowserInfo> {
+            Ok(BrowserInfo {
+                name: "GtkLikeLoop".into(),
+                vendor: "Test".into(),
+                version: "1.0".into(),
+                build_id: "1".into(),
+            })
+        }
+
+        async fn open_options_page(
+            &self,
+            _extension_id: &ExtensionId,
+            _options_url: &str,
+            _open_in_tab: bool,
+        ) -> WebExtResult<()> {
+            Ok(())
+        }
+    }
+
+    #[async_trait(?Send)]
+    impl EventSink for DelayedDialogBrowser {
+        async fn dispatch_event(&self, _event: EventPacket) -> WebExtResult<()> {
+            Ok(())
+        }
+    }
+
+    #[async_trait(?Send)]
+    impl PermissionsHost for DelayedDialogBrowser {
+        async fn prompt_optional_permissions(
+            &self,
+            _extension_id: &ExtensionId,
+            _extension_name: &str,
+            _requested: &PermissionSet,
+        ) -> WebExtResult<bool> {
+            let (tx, rx) = oneshot::channel();
+            *self.pending_prompt.borrow_mut() = Some(tx);
+            Ok(rx.await.unwrap_or(false))
+        }
+    }
+
+    impl BrowserHost for DelayedDialogBrowser {
+        fn runtime(&self) -> &dyn RuntimeHost {
+            self
+        }
+
+        fn event_sink(&self) -> &dyn EventSink {
+            self
+        }
+
+        fn permissions(&self) -> Option<&dyn PermissionsHost> {
+            Some(self)
+        }
+    }
+
+    let pending_prompt = Rc::new(RefCell::new(None));
+    let runner = QuickJsExtensionRunner::new(DelayedDialogBrowser {
+        pending_prompt: pending_prompt.clone(),
+    });
+
+    let ext_id = block_on(runner.install_from_json(
+        r#"{
+            "manifest_version": 3,
+            "name": "Async Dialog Ext",
+            "version": "1.0",
+            "optional_permissions": ["bookmarks"]
+        }"#,
+        InstallOptions::default(),
+    ))
+    .unwrap();
+
+    let realm = runner
+        .open_realm(CallerContext::background(ext_id))
+        .unwrap();
+
+    // Start async JS requesting an optional permission.
+    // MUST return immediately without deadlocking/parking the main thread!
+    realm
+        .start_eval_async(
+            r#"
+                const granted = await browser.permissions.request({ permissions: ["bookmarks"] });
+                const hasNow = await browser.permissions.contains({ permissions: ["bookmarks"] });
+                return { granted, hasNow };
+            "#,
+        )
+        .unwrap();
+
+    // Still pending while waiting for the user dialog on the SAME thread!
+    assert!(runner.has_pending_tasks());
+    assert!(realm.poll_eval_async_result().unwrap().is_none());
+
+    // Simulate the user clicking "Allow" on the GTK main loop (same thread!)
+    let dialog_tx = pending_prompt
+        .borrow_mut()
+        .take()
+        .expect("dialog prompt should have been opened");
+    dialog_tx.send(true).unwrap();
+
+    // Non-blocking tick resolves the JS Promise cleanly!
+    runner.poll_pending().unwrap();
+    assert!(!runner.has_pending_tasks());
+
+    let val = realm
+        .poll_eval_async_result()
+        .unwrap()
+        .expect("async JS should have settled after dialog approval");
+    assert_eq!(val["granted"], true);
+    assert_eq!(val["hasNow"], true);
+}
+
+#[test]
+fn web_request_multi_realm_listener_ids_do_not_collide_and_teardown_is_isolated() {
+    let runner = QuickJsExtensionRunner::new(MockBrowser::new());
+    let ext_id = block_on(runner.install_from_json(
+        r#"{
+            "manifest_version": 2,
+            "name": "Multi-Realm Blocker",
+            "version": "1.0",
+            "permissions": ["webRequest", "webRequestBlocking", "<all_urls>"]
+        }"#,
+        InstallOptions::default(),
+    ))
+    .unwrap();
+
+    let bg = runner
+        .open_realm(CallerContext::background(ext_id.clone()))
+        .unwrap();
+    let popup = runner
+        .open_realm(CallerContext::popup(ext_id.clone(), None))
+        .unwrap();
+
+    // Both independent realms initialize their own listener counter at 1 (`wr-onBeforeRequest-1`)!
+    bg.eval_file(
+        "bg.js",
+        r#"
+            browser.webRequest.onBeforeRequest.addListener(
+                () => ({ cancel: true }),
+                { urls: ["*://*.bg-block.test/*"] },
+                ["blocking"]
+            );
+        "#,
+    )
+    .unwrap();
+
+    popup
+        .eval_file(
+            "popup.js",
+            r#"
+                browser.webRequest.onBeforeRequest.addListener(
+                    () => ({ redirectUrl: "https://safe.test/ok.js" }),
+                    { urls: ["*://*.popup-redir.test/*"] },
+                    ["blocking"]
+                );
+            "#,
+        )
+        .unwrap();
+
+    // Both listeners must coexist without overwriting each other!
+    assert_eq!(runner.browser().web_request_listener_count(), 2);
+
+    let make_req = |url: &str| WebRequestDetails {
+        request_id: "r1".into(),
+        url: url.into(),
+        method: "GET".into(),
+        frame_id: FrameId::TOP_LEVEL,
+        parent_frame_id: FrameId(-1),
+        tab_id: TabId(1),
+        resource_type: ResourceType::Script,
+        time_stamp: 1,
+        initiator: None,
+        status_code: None,
+        request_headers: None,
+        response_headers: None,
+    };
+
+    let r_bg = block_on(
+        runner
+            .manager()
+            .dispatch_web_request(WebRequestStage::OnBeforeRequest, &make_req("https://a.bg-block.test/x.js")),
+    )
+    .unwrap();
+    assert!(r_bg.cancel);
+
+    let r_popup = block_on(
+        runner
+            .manager()
+            .dispatch_web_request(WebRequestStage::OnBeforeRequest, &make_req("https://a.popup-redir.test/y.js")),
+    )
+    .unwrap();
+    assert_eq!(
+        r_popup.redirect_url.as_deref(),
+        Some("https://safe.test/ok.js")
+    );
+
+    // Closing popup realm removes ONLY popup's listener; background listener stays intact!
+    block_on(runner.close_realm(&ext_id, &popup.caller.context_id)).unwrap();
+    assert_eq!(runner.browser().web_request_listener_count(), 1);
+
+    let r_popup_after = block_on(
+        runner
+            .manager()
+            .dispatch_web_request(WebRequestStage::OnBeforeRequest, &make_req("https://a.popup-redir.test/y.js")),
+    )
+    .unwrap();
+    assert!(r_popup_after.redirect_url.is_none());
+
+    let r_bg_after = block_on(
+        runner
+            .manager()
+            .dispatch_web_request(WebRequestStage::OnBeforeRequest, &make_req("https://a.bg-block.test/x.js")),
+    )
+    .unwrap();
+    assert!(r_bg_after.cancel);
+
+    // Disabling with cleanup removes remaining host listeners
+    block_on(runner.manager().disable_and_cleanup(&ext_id)).unwrap();
+    assert_eq!(runner.browser().web_request_listener_count(), 0);
+}
+
+#[test]
+fn uninstall_cleans_up_all_host_resources() {
+    use webext_core::api::scripting::ContentScriptFilter;
+    use webext_host::{AlarmsHost, NotificationsHost, OffscreenHost, ScriptingHost};
+
+    let runner = QuickJsExtensionRunner::new(MockBrowser::new());
+    let ext_id = block_on(runner.install_from_json(
+        r#"{
+            "manifest_version": 3,
+            "name": "Cleanup Ext",
+            "version": "1.0",
+            "permissions": [
+                "webRequest",
+                "webRequestBlocking",
+                "alarms",
+                "notifications",
+                "offscreen",
+                "scripting",
+                "menus"
+            ],
+            "host_permissions": ["<all_urls>"]
+        }"#,
+        InstallOptions::default(),
+    ))
+    .unwrap();
+
+    let bg = runner
+        .open_realm(CallerContext::background(ext_id.clone()))
+        .unwrap();
+
+    bg.eval_async_json(
+        r#"
+            browser.webRequest.onBeforeRequest.addListener(() => ({}), { urls: ["<all_urls>"] });
+            browser.menus.create({ id: "m1", title: "Menu" });
+            await browser.alarms.create("a1", { delayInMinutes: 5 });
+            await browser.notifications.create("n1", { type: "basic", title: "T", message: "M" });
+            await browser.offscreen.createDocument({
+                url: "off.html",
+                reasons: ["DOM_PARSER"],
+                justification: "test"
+            });
+            await browser.scripting.registerContentScripts([{
+                id: "dyn-1",
+                matches: ["<all_urls>"],
+                js: ["x.js"]
+            }]);
+        "#,
+    )
+    .unwrap();
+
+    assert_eq!(runner.browser().web_request_listener_count(), 1);
+    assert!(block_on(OffscreenHost::has_document(runner.browser(), &ext_id)).unwrap());
+    assert_eq!(
+        block_on(NotificationsHost::get_all(runner.browser(), &ext_id))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        block_on(
+            ScriptingHost::get_registered_content_scripts(
+                runner.browser(),
+                &ext_id,
+                ContentScriptFilter::default()
+            )
+        )
+        .unwrap()
+        .len(),
+        1
+    );
+
+    block_on(runner.manager().uninstall(&ext_id)).unwrap();
+
+    assert_eq!(runner.browser().web_request_listener_count(), 0);
+    assert!(!block_on(OffscreenHost::has_document(runner.browser(), &ext_id)).unwrap());
+    assert!(
+        block_on(NotificationsHost::get_all(runner.browser(), &ext_id))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(block_on(AlarmsHost::get_all(runner.browser(), &ext_id))
+        .unwrap()
+        .is_empty());
+    assert!(block_on(
+        ScriptingHost::get_registered_content_scripts(
+            runner.browser(),
+            &ext_id,
+            ContentScriptFilter::default()
+        )
+    )
+    .unwrap()
+    .is_empty());
 }

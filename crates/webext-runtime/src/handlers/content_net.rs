@@ -120,12 +120,19 @@ pub async fn dispatch_web_request<H: BrowserHost>(
             if spec.extra_info_spec.iter().any(|s| s == "blocking") {
                 d.require_api_permission(ext, ApiPermission::WebRequestBlocking, &full)?;
             }
-            wr.add_listener(&ext.id, spec.clone()).await?;
+            let local_id = spec.listener_id.clone();
+            let host_id =
+                crate::extension::scoped_web_request_listener_id(&caller.context_id, &local_id);
+            let mut host_spec = spec.clone();
+            host_spec.listener_id = host_id.clone();
+            wr.add_listener(&ext.id, host_spec).await?;
             if let Some(loaded) = d.manager.extensions.write().unwrap().get_mut(&ext.id) {
                 loaded.web_request_listeners.insert(
-                    spec.listener_id.clone(),
+                    (caller.context_id.clone(), local_id.clone()),
                     crate::extension::RegisteredWebRequestListener {
                         context_id: caller.context_id.clone(),
+                        local_listener_id: local_id,
+                        host_listener_id: host_id,
                         spec,
                     },
                 );
@@ -133,11 +140,21 @@ pub async fn dispatch_web_request<H: BrowserHost>(
             Ok(Value::Null)
         }
         "removeListener" => {
-            let listener_id: String = RpcDispatcher::<H>::parse_args(&full, args)?;
-            wr.remove_listener(&ext.id, &listener_id).await?;
-            if let Some(loaded) = d.manager.extensions.write().unwrap().get_mut(&ext.id) {
-                loaded.web_request_listeners.remove(&listener_id);
+            let local_id: String = RpcDispatcher::<H>::parse_args(&full, args)?;
+            let host_id = {
+                let mut map = d.manager.extensions.write().unwrap();
+                map.get_mut(&ext.id)
+                    .and_then(|loaded| {
+                        loaded
+                            .web_request_listeners
+                            .remove(&(caller.context_id.clone(), local_id.clone()))
+                    })
+                    .map(|reg| reg.host_listener_id)
             }
+            .unwrap_or_else(|| {
+                crate::extension::scoped_web_request_listener_id(&caller.context_id, &local_id)
+            });
+            wr.remove_listener(&ext.id, &host_id).await?;
             Ok(Value::Null)
         }
         "handlerBehaviorChanged" => {

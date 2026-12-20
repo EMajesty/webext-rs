@@ -1,44 +1,18 @@
-use rquickjs::{Context, Ctx, Function, Object, Promise, Runtime, Value as JsValue};
+use rquickjs::{Context, Ctx, Function, Null, Object, Promise, Runtime, Value as JsValue};
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::future::Future;
-use std::pin::pin;
 use std::rc::Rc;
-use std::sync::Arc;
-use std::task::{Context as TaskContext, Poll, Wake, Waker};
 use webext_core::{CallerContext, EventPacket, WebExtError, WebExtResult};
 
-/// Callback invoked by a [`QuickJsRealm`] whenever JS calls `__webext_invoke` or `__webext_invoke_sync`.
+/// Non-blocking callback invoked by a [`QuickJsRealm`] whenever JS calls `__webext_invoke`
+/// or `__webext_invoke_sync`.
 ///
-/// The [`CallerContext`] passed as the first argument is always the **host-bound trusted caller**
-/// associated with this realm — never deserialized from untrusted JS JSON.
-pub type RpcBridgeFn = Rc<dyn Fn(&CallerContext, &str) -> String>;
-
-/// Re-entrant single-thread future executor that can be nested safely across
-/// `Rust -> JS -> Rust -> JS` callbacks without hitting `futures_executor::LocalPool`'s
-/// `EnterError` thread-local guard.
-pub fn block_on_reentrant<F: Future>(fut: F) -> F::Output {
-    struct ThreadParker(std::thread::Thread);
-    impl Wake for ThreadParker {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-
-    let waker = Waker::from(Arc::new(ThreadParker(std::thread::current())));
-    let mut cx = TaskContext::from_waker(&waker);
-    let mut pinned = pin!(fut);
-    loop {
-        match pinned.as_mut().poll(&mut cx) {
-            Poll::Ready(output) => return output,
-            Poll::Pending => std::thread::park(),
-        }
-    }
-}
+/// - The [`CallerContext`] is always the **host-bound trusted caller** associated with this realm.
+/// - Returning `Some(response_json)` resolves the call immediately.
+/// - Returning `None` leaves the JS Promise pending until the host event loop completes the
+///   underlying async operation and calls [`QuickJsRealm::resolve_rpc`].
+pub type RpcBridgeFn = Rc<dyn Fn(&CallerContext, &str) -> Option<String>>;
 
 struct InUseGuard<'a>(&'a Cell<bool>);
 impl Drop for InUseGuard<'_> {
@@ -49,22 +23,27 @@ impl Drop for InUseGuard<'_> {
 
 /// An isolated QuickJS execution realm (background worker, popup, options page, or content script)
 /// bound to a single host-trusted [`CallerContext`].
+///
+/// Completely non-blocking: never parks the thread. Re-entrant events or RPC resolutions arriving
+/// while this realm is active on the call stack are queued and flushed cooperatively in [`Self::pump`].
 pub struct QuickJsRealm {
     pub caller: CallerContext,
     runtime: Runtime,
     context: Context,
     in_use: Cell<bool>,
     pending_events: RefCell<VecDeque<EventPacket>>,
+    pending_resolutions: RefCell<VecDeque<String>>,
     console_logs: Rc<RefCell<Vec<String>>>,
 }
 
 impl QuickJsRealm {
-    /// Creates a new isolated QuickJS realm, installs host-bound `__webext_invoke` and
-    /// `__webext_invoke_sync` native bindings, and evaluates the generated WebExtension JS shim.
+    /// Creates a new isolated QuickJS realm, installs host-bound non-blocking `__webext_invoke`
+    /// and `__webext_invoke_sync` native bindings, and evaluates the generated WebExtension JS shim.
     pub fn new(
         caller: CallerContext,
         shim_js: &str,
-        rpc_bridge: RpcBridgeFn,
+        async_bridge: RpcBridgeFn,
+        sync_bridge: RpcBridgeFn,
     ) -> WebExtResult<Self> {
         let runtime = Runtime::new()
             .map_err(|e| WebExtError::Internal(format!("failed to create QuickJS runtime: {e}")))?;
@@ -78,13 +57,13 @@ impl QuickJsRealm {
             context,
             in_use: Cell::new(false),
             pending_events: RefCell::new(VecDeque::new()),
+            pending_resolutions: RefCell::new(VecDeque::new()),
             console_logs: console_logs.clone(),
         };
 
         realm.with_ctx(|ctx| -> WebExtResult<()> {
             let globals = ctx.globals();
 
-            // Minimal console.log / console.error capture for debugging extension scripts
             let console = Object::new(ctx.clone())
                 .map_err(|e| WebExtError::Internal(format!("QuickJS console init: {e}")))?;
             let logs_for_log = console_logs.clone();
@@ -107,29 +86,30 @@ impl QuickJsRealm {
                 .set("console", console)
                 .map_err(|e| WebExtError::Internal(e.to_string()))?;
 
-            // Host-bound trusted __webext_invoke (async RPC — returns JSON string directly; shim resolves Promise)
-            let bridge_async = rpc_bridge.clone();
+            // Host-bound non-blocking __webext_invoke: returns Option<String>.
+            // `Some(json)` resolves immediately; `None` (JS undefined) leaves the Promise pending
+            // until the host event loop finishes and invokes `QuickJsRealm::resolve_rpc(json)`.
             let caller_async = caller.clone();
-            let invoke_fn = Function::new(ctx.clone(), move |req_json: String| -> String {
-                bridge_async(&caller_async, &req_json)
-            })
-            .map_err(|e| WebExtError::Internal(e.to_string()))?;
+            let invoke_fn =
+                Function::new(ctx.clone(), move |req_json: String| -> Option<String> {
+                    async_bridge(&caller_async, &req_json)
+                })
+                .map_err(|e| WebExtError::Internal(e.to_string()))?;
             globals
                 .set("__webext_invoke", invoke_fn)
                 .map_err(|e| WebExtError::Internal(e.to_string()))?;
 
-            // Host-bound trusted __webext_invoke_sync (synchronous RPC for getManifest/connect/i18n/menus/webRequest)
-            let bridge_sync = rpc_bridge;
+            // Host-bound non-blocking __webext_invoke_sync for synchronous spec APIs.
             let caller_sync = caller;
-            let invoke_sync_fn = Function::new(ctx.clone(), move |req_json: String| -> String {
-                bridge_sync(&caller_sync, &req_json)
-            })
-            .map_err(|e| WebExtError::Internal(e.to_string()))?;
+            let invoke_sync_fn =
+                Function::new(ctx.clone(), move |req_json: String| -> Option<String> {
+                    sync_bridge(&caller_sync, &req_json)
+                })
+                .map_err(|e| WebExtError::Internal(e.to_string()))?;
             globals
                 .set("__webext_invoke_sync", invoke_sync_fn)
                 .map_err(|e| WebExtError::Internal(e.to_string()))?;
 
-            // Evaluate the WebExtension compatibility shim (`browser.*` & `chrome.*`)
             eval_script_inner(&ctx, shim_js, "webext_bridge_shim.js")?;
             Ok(())
         })?;
@@ -144,6 +124,32 @@ impl QuickJsRealm {
         self.context.with(f)
     }
 
+    /// Resolves a previously pending async RPC call inside this realm by invoking
+    /// `globalThis.__webext_resolve(responseJson)` and pumping microtasks.
+    pub fn resolve_rpc(&self, response_json: &str) -> WebExtResult<()> {
+        if self.in_use.get() {
+            self.pending_resolutions
+                .borrow_mut()
+                .push_back(response_json.to_owned());
+            return Ok(());
+        }
+        self.resolve_rpc_now(response_json)?;
+        self.pump()
+    }
+
+    fn resolve_rpc_now(&self, response_json: &str) -> WebExtResult<()> {
+        self.with_ctx(|ctx| -> WebExtResult<()> {
+            let globals = ctx.globals();
+            let resolve_fn: Function = globals
+                .get("__webext_resolve")
+                .map_err(|e| WebExtError::Internal(format!("missing __webext_resolve: {e}")))?;
+            resolve_fn
+                .call::<_, ()>((response_json.to_owned(),))
+                .map_err(|e| format_js_exception(&ctx, e))?;
+            Ok(())
+        })
+    }
+
     /// Evaluates JavaScript source code in this realm, drains pending microtasks and queued events,
     /// and returns the JSON-serialized evaluation result.
     pub fn eval_json(&self, source: &str) -> WebExtResult<Value> {
@@ -155,9 +161,9 @@ impl QuickJsRealm {
         serde_json::from_str(&raw_json).map_err(WebExtError::from)
     }
 
-    /// Evaluates an async JavaScript body (wrapped in an `async () => { ... }` IIFE),
-    /// drains pending microtasks and queued events until settled, and returns the resolved JSON value.
-    pub fn eval_async_json(&self, source: &str) -> WebExtResult<Value> {
+    /// Starts an async JavaScript block without blocking for external pending host futures.
+    /// Poll completion with [`Self::poll_eval_async_result`].
+    pub fn start_eval_async(&self, source: &str) -> WebExtResult<()> {
         let wrapper = format!(
             r#"(function () {{
                 globalThis.__webext_eval_done = false;
@@ -183,15 +189,17 @@ impl QuickJsRealm {
             Ok(())
         })?;
 
-        self.pump()?;
+        self.pump()
+    }
 
-        self.with_ctx(|ctx| -> WebExtResult<Value> {
+    /// Checks whether the async JS block started by [`Self::start_eval_async`] has settled.
+    /// Returns `Ok(None)` if it is still awaiting a pending host RPC.
+    pub fn poll_eval_async_result(&self) -> WebExtResult<Option<Value>> {
+        self.with_ctx(|ctx| -> WebExtResult<Option<Value>> {
             let globals = ctx.globals();
             let done: bool = globals.get("__webext_eval_done").unwrap_or(false);
             if !done {
-                return Err(WebExtError::Internal(
-                    "async JS evaluation did not settle".into(),
-                ));
+                return Ok(None);
             }
             let err: Option<String> = globals.get("__webext_eval_err").unwrap_or(None);
             if let Some(e) = err {
@@ -199,9 +207,21 @@ impl QuickJsRealm {
             }
             let ok_json: Option<String> = globals.get("__webext_eval_ok").unwrap_or(None);
             match ok_json {
-                Some(s) => serde_json::from_str(&s).map_err(WebExtError::from),
-                None => Ok(Value::Null),
+                Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+                None => Ok(Some(Value::Null)),
             }
+        })
+    }
+
+    /// Convenience helper for async JS blocks whose host RPCs complete immediately.
+    /// For host operations that suspend asynchronously across event-loop turns, use
+    /// [`crate::QuickJsExtensionRunner::eval_async`] instead.
+    pub fn eval_async_json(&self, source: &str) -> WebExtResult<Value> {
+        self.start_eval_async(source)?;
+        self.poll_eval_async_result()?.ok_or_else(|| {
+            WebExtError::Internal(
+                "async JS evaluation is still pending on an async host operation; await QuickJsExtensionRunner::eval_async instead".into(),
+            )
         })
     }
 
@@ -216,10 +236,8 @@ impl QuickJsRealm {
 
     /// Delivers an [`EventPacket`] into `globalThis.__webext_dispatch_event`.
     ///
-    /// If this realm is currently executing on the call stack (re-entrant self-event such as
-    /// `storage.onChanged` or a synchronous reply on an active `Port`), the event is queued and
-    /// delivered on the very next turn once the active JS frame finishes — matching browser event-loop
-    /// semantics and preventing QuickJS `RefCell` re-entrancy panics.
+    /// If this realm is currently executing on the call stack, the event is queued and delivered
+    /// once the active JS frame exits.
     pub fn dispatch_event(&self, event: &EventPacket) -> WebExtResult<Option<Value>> {
         if self.in_use.get() {
             self.pending_events.borrow_mut().push_back(event.clone());
@@ -249,7 +267,7 @@ impl QuickJsRealm {
 
             if let Some(promise) = val.clone().into_promise() {
                 let _ = globals.set("__webext_ev_done", false);
-                let _ = globals.set("__webext_ev_val", rquickjs::Null);
+                let _ = globals.set("__webext_ev_val", Null);
                 let _ = globals.set("__webext_ev_promise", promise);
                 let attach = r#"
                     globalThis.__webext_ev_promise.then(
@@ -294,7 +312,7 @@ impl QuickJsRealm {
         }
     }
 
-    /// Pumps both QuickJS microtask jobs AND any queued re-entrant events until idle.
+    /// Pumps pending RPC resolutions, QuickJS microtask jobs, and queued re-entrant events until idle.
     pub fn pump(&self) -> WebExtResult<()> {
         let mut rounds = 0usize;
         loop {
@@ -304,17 +322,25 @@ impl QuickJsRealm {
                     "exceeded QuickJS event pump iteration limit".into(),
                 ));
             }
-            self.drain_jobs_only()?;
-            let next_ev = self.pending_events.borrow_mut().pop_front();
-            match next_ev {
-                Some(ev) => {
-                    let _ = self.dispatch_event_now(&ev)?;
-                }
-                None => {
-                    if !self.runtime.is_job_pending() {
-                        break;
-                    }
-                }
+            let mut progressed = false;
+
+            while let Some(resp_json) = self.pending_resolutions.borrow_mut().pop_front() {
+                self.resolve_rpc_now(&resp_json)?;
+                progressed = true;
+            }
+
+            if self.runtime.is_job_pending() {
+                self.drain_jobs_only()?;
+                progressed = true;
+            }
+
+            if let Some(ev) = self.pending_events.borrow_mut().pop_front() {
+                let _ = self.dispatch_event_now(&ev)?;
+                progressed = true;
+            }
+
+            if !progressed {
+                break;
             }
         }
         Ok(())

@@ -1,14 +1,16 @@
-use crate::realm::{block_on_reentrant, QuickJsRealm, RpcBridgeFn};
+use crate::realm::{QuickJsRealm, RpcBridgeFn};
+use crate::scheduler::{poll_future_once, LocalTaskQueue, LocalTaskSpawner};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::task::Poll;
 use webext_core::api::scripting::RunAt;
 use webext_core::{
     BackgroundSpec, CallerContext, ContextId, EventPacket, ExtensionId, ExtensionPackage, FrameId,
-    TabId, WebExtError, WebExtResult,
+    TabId, UntrustedRpcCall, WebExtError, WebExtResult,
 };
 use webext_host::{
     ActionHost, AlarmsHost, BookmarksHost, BrowserHost, CommandsHost, CookiesHost, DownloadsHost,
@@ -21,25 +23,25 @@ use webext_runtime::{ExtensionManager, InstallOptions};
 /// Shared single-threaded realm registry and background-worker suspension tracker.
 struct RealmTable<B: BrowserHost + 'static> {
     realms: HashMap<ContextId, Rc<QuickJsRealm>>,
-    /// Extensions whose background script/service worker was suspended and should auto-wake on events.
     suspended_backgrounds: HashSet<ExtensionId>,
-    /// Back-reference to the owning `ExtensionManager` (set right after manager creation).
     manager: Option<Rc<ExtensionManager<QuickJsBrowserHost<B>>>>,
+    spawner: Rc<dyn LocalTaskSpawner>,
 }
 
 impl<B: BrowserHost + 'static> RealmTable<B> {
-    fn new() -> Self {
+    fn new(spawner: Rc<dyn LocalTaskSpawner>) -> Self {
         Self {
             realms: HashMap::new(),
             suspended_backgrounds: HashSet::new(),
             manager: None,
+            spawner,
         }
     }
 }
 
 /// A [`BrowserHost`] adapter wrapping any inner browser engine `B` (including `!Send` / `!Sync`
 /// single-threaded hosts) and routing [`EventSink`] deliveries into live [`QuickJsRealm`]s,
-/// with automatic MV3 service-worker wake-on-event support.
+/// with automatic MV3 service-worker wake-on-event support and non-blocking async task spawning.
 pub struct QuickJsBrowserHost<B: BrowserHost + 'static> {
     inner: B,
     table: Rc<RefCell<RealmTable<B>>>,
@@ -50,7 +52,7 @@ impl<B: BrowserHost + 'static> QuickJsBrowserHost<B> {
         &self.inner
     }
 
-    fn wake_suspended_background_if_needed(&self, ext_id: &ExtensionId) -> WebExtResult<()> {
+    async fn wake_suspended_background_if_needed(&self, ext_id: &ExtensionId) -> WebExtResult<()> {
         let should_wake = self
             .table
             .borrow()
@@ -61,7 +63,7 @@ impl<B: BrowserHost + 'static> QuickJsBrowserHost<B> {
         }
         let mgr = self.table.borrow().manager.clone();
         if let Some(mgr) = mgr {
-            start_background_realm(&self.table, &mgr, ext_id)?;
+            start_background_realm(&self.table, &mgr, ext_id).await?;
         }
         Ok(())
     }
@@ -75,13 +77,11 @@ impl<B: BrowserHost + 'static> EventSink for QuickJsBrowserHost<B> {
     }
 
     async fn dispatch_event_with_reply(&self, event: EventPacket) -> WebExtResult<Option<Value>> {
-        // Forward to inner browser sink for observability/logging first.
         let _ = self.inner.event_sink().dispatch_event(event.clone()).await;
 
-        // Auto-wake suspended MV3 background worker on incoming events!
-        self.wake_suspended_background_if_needed(&event.extension_id)?;
+        self.wake_suspended_background_if_needed(&event.extension_id)
+            .await?;
 
-        // Collect target realms (cloning Rc handles and dropping RefCell borrow before entering JS!)
         let targets: Vec<Rc<QuickJsRealm>> = {
             let table = self.table.borrow();
             if let Some(target_ctx) = &event.target_context {
@@ -192,23 +192,41 @@ impl<B: BrowserHost + 'static> BrowserHost for QuickJsBrowserHost<B> {
 }
 
 /// High-level QuickJS extension runner managing real JS realms, background scripts/service workers,
-/// worker suspension & auto-wake, and content-script injection for any [`BrowserHost`].
+/// worker suspension & auto-wake, content-script injection, and completely non-blocking async
+/// host RPC scheduling for any [`BrowserHost`].
 pub struct QuickJsExtensionRunner<B: BrowserHost + 'static> {
     manager: Rc<ExtensionManager<QuickJsBrowserHost<B>>>,
     table: Rc<RefCell<RealmTable<B>>>,
+    default_queue: Option<LocalTaskQueue>,
 }
 
 impl<B: BrowserHost + 'static> QuickJsExtensionRunner<B> {
-    /// Creates a new QuickJS extension runner backed by `browser_host`.
+    /// Creates a new QuickJS extension runner backed by `browser_host` and the built-in
+    /// cooperative [`LocalTaskQueue`].
     pub fn new(browser_host: B) -> Self {
-        let table = Rc::new(RefCell::new(RealmTable::new()));
+        let queue = LocalTaskQueue::new();
+        let spawner: Rc<dyn LocalTaskSpawner> = Rc::new(queue.clone());
+        let mut runner = Self::with_spawner(browser_host, spawner);
+        runner.default_queue = Some(queue);
+        runner
+    }
+
+    /// Creates a new QuickJS extension runner using a custom host [`LocalTaskSpawner`]
+    /// (for example, wrapping `glib::MainContext::default().spawn_local(fut)` in WebKitGTK
+    /// or `tokio::task::LocalSet::spawn_local` in Tokio).
+    pub fn with_spawner(browser_host: B, spawner: Rc<dyn LocalTaskSpawner>) -> Self {
+        let table = Rc::new(RefCell::new(RealmTable::new(spawner)));
         let wrapped = Arc::new(QuickJsBrowserHost {
             inner: browser_host,
             table: table.clone(),
         });
         let manager = Rc::new(ExtensionManager::new(wrapped));
         table.borrow_mut().manager = Some(manager.clone());
-        Self { manager, table }
+        Self {
+            manager,
+            table,
+            default_queue: None,
+        }
     }
 
     pub fn manager(&self) -> &ExtensionManager<QuickJsBrowserHost<B>> {
@@ -219,16 +237,75 @@ impl<B: BrowserHost + 'static> QuickJsExtensionRunner<B> {
         self.manager.host().inner()
     }
 
-    /// Installs an [`ExtensionPackage`] and immediately starts its background script / service worker
-    /// (if declared) BEFORE firing `runtime.onInstalled` into the live JS realm!
+    /// Performs a single non-blocking poll of any pending async RPC tasks in the built-in
+    /// [`LocalTaskQueue`] and pumps all active JS realms. Never blocks or parks the thread.
+    pub fn poll_pending(&self) -> WebExtResult<()> {
+        if let Some(q) = &self.default_queue {
+            q.poll_until_stalled();
+        }
+        self.pump_all_realms()
+    }
+
+    /// Returns true if the built-in [`LocalTaskQueue`] still has in-flight async host RPC tasks.
+    pub fn has_pending_tasks(&self) -> bool {
+        self.default_queue
+            .as_ref()
+            .is_some_and(LocalTaskQueue::has_pending)
+    }
+
+    /// Cooperatively drives all pending async host RPC tasks until complete on the caller's
+    /// outer async executor (e.g. `LocalPool`, `LocalSet`, or `glib::MainContext`), pumping
+    /// JS realms as each task settles.
+    pub async fn pump_async(&self) -> WebExtResult<()> {
+        if let Some(q) = &self.default_queue {
+            q.drive_pending().await;
+        }
+        self.pump_all_realms()
+    }
+
+    /// Evaluates an async JS block inside `realm` and cooperatively awaits all pending host RPCs
+    /// (including operations that return `Poll::Pending` on the same thread!) until settled.
+    pub async fn eval_async(&self, realm: &QuickJsRealm, source: &str) -> WebExtResult<Value> {
+        realm.start_eval_async(source)?;
+        loop {
+            if let Some(val) = realm.poll_eval_async_result()? {
+                return Ok(val);
+            }
+            if let Some(q) = &self.default_queue {
+                if q.has_pending() {
+                    q.drive_pending().await;
+                    self.pump_all_realms()?;
+                    continue;
+                }
+            }
+            realm.pump()?;
+            if let Some(val) = realm.poll_eval_async_result()? {
+                return Ok(val);
+            }
+            return Err(WebExtError::Internal(
+                "async JS evaluation did not settle and no host tasks remain pending".into(),
+            ));
+        }
+    }
+
+    fn pump_all_realms(&self) -> WebExtResult<()> {
+        let realms: Vec<Rc<QuickJsRealm>> =
+            self.table.borrow().realms.values().cloned().collect();
+        for realm in realms {
+            realm.pump()?;
+        }
+        Ok(())
+    }
+
+    /// Installs an [`ExtensionPackage`], starts its background script / service worker,
+    /// and delivers `runtime.onInstalled` into the live JS realm.
     pub async fn install_and_start_package(
         &self,
         package: ExtensionPackage,
         temporary: bool,
     ) -> WebExtResult<ExtensionId> {
         let ext_id = self.manager.install_package(package, temporary).await?;
-        self.start_background(&ext_id)?;
-        // Re-deliver runtime.onInstalled now that the background script's listeners are registered.
+        self.start_background(&ext_id).await?;
         let details = webext_core::api::runtime::InstalledDetails {
             reason: webext_core::api::runtime::OnInstalledReason::Install,
             previous_version: None,
@@ -241,6 +318,7 @@ impl<B: BrowserHost + 'static> QuickJsExtensionRunner<B> {
             vec![serde_json::json!(details)],
         );
         self.manager.host().event_sink().dispatch_event(pkt).await?;
+        self.pump_async().await?;
         Ok(ext_id)
     }
 
@@ -274,8 +352,11 @@ impl<B: BrowserHost + 'static> QuickJsExtensionRunner<B> {
     }
 
     /// Starts (or wakes) an extension's background script / MV3 service worker from its package/assets.
-    pub fn start_background(&self, ext_id: &ExtensionId) -> WebExtResult<Option<Rc<QuickJsRealm>>> {
-        start_background_realm(&self.table, &self.manager, ext_id)
+    pub async fn start_background(
+        &self,
+        ext_id: &ExtensionId,
+    ) -> WebExtResult<Option<Rc<QuickJsRealm>>> {
+        start_background_realm(&self.table, &self.manager, ext_id).await
     }
 
     /// Suspends an extension's background realm (simulating MV3 idle service worker termination).
@@ -298,7 +379,7 @@ impl<B: BrowserHost + 'static> QuickJsExtensionRunner<B> {
 
     /// Evaluates matching declarative `content_scripts` for `(tab_id, frame_id, url, run_at)`
     /// inside isolated content-script QuickJS realms and returns the spawned realms.
-    pub fn inject_content_scripts(
+    pub async fn inject_content_scripts(
         &self,
         tab_id: TabId,
         frame_id: FrameId,
@@ -318,11 +399,12 @@ impl<B: BrowserHost + 'static> QuickJsExtensionRunner<B> {
             let caller = CallerContext::content_script(ext_id.clone(), tab_id, frame_id, url);
             let realm = self.open_realm(caller)?;
             for js_path in &cs.js {
-                let source = load_extension_script(&self.manager, &ext_id, js_path)?;
+                let source = load_extension_script(&self.manager, &ext_id, js_path).await?;
                 realm.eval_file(js_path, &source)?;
             }
             spawned.push(realm);
         }
+        self.pump_async().await?;
         Ok(spawned)
     }
 }
@@ -333,17 +415,85 @@ fn create_and_register_realm<B: BrowserHost + 'static>(
     caller: CallerContext,
 ) -> WebExtResult<Rc<QuickJsRealm>> {
     let shim_js = manager.generate_js_shim(caller.clone());
-    let mgr_for_bridge = manager.clone();
-    let bridge: RpcBridgeFn = Rc::new(move |trusted_caller, req_json| {
-        block_on_reentrant(mgr_for_bridge.dispatch_untrusted_json(trusted_caller, req_json))
+    let spawner = table.borrow().spawner.clone();
+
+    // Non-blocking async RPC bridge (`__webext_invoke`):
+    // 1. Try pure synchronous fast-path if applicable.
+    // 2. Poll the async RPC future ONCE non-blockingly.
+    // 3. If `Poll::Pending`, spawn onto `LocalTaskSpawner` and resolve via `realm.resolve_rpc` later!
+    let mgr_async = manager.clone();
+    let table_async = table.clone();
+    let spawner_async = spawner.clone();
+    let async_bridge: RpcBridgeFn = Rc::new(move |trusted_caller, req_json| {
+        if let Ok(call) = serde_json::from_str::<UntrustedRpcCall>(req_json) {
+            if let Some(resp) = mgr_async.try_dispatch_sync_untrusted(trusted_caller, &call) {
+                return serde_json::to_string(&resp).ok();
+            }
+        }
+        let mgr = mgr_async.clone();
+        let caller_owned = trusted_caller.clone();
+        let req_owned = req_json.to_owned();
+        let mut fut =
+            Box::pin(async move { mgr.dispatch_untrusted_json(&caller_owned, &req_owned).await });
+
+        match poll_future_once(fut.as_mut()) {
+            Poll::Ready(resp_json) => Some(resp_json),
+            Poll::Pending => {
+                let ctx_id = trusted_caller.context_id.clone();
+                let tbl = table_async.clone();
+                spawner_async.spawn_local(Box::pin(async move {
+                    let resp_json = fut.await;
+                    let realm_opt = tbl.borrow().realms.get(&ctx_id).cloned();
+                    if let Some(realm) = realm_opt {
+                        let _ = realm.resolve_rpc(&resp_json);
+                    }
+                }));
+                None
+            }
+        }
     });
+
+    // Non-blocking synchronous RPC bridge (`__webext_invoke_sync`):
+    // Never calls `std::thread::park()`. Uses pure synchronous fast-path first; otherwise polls
+    // once non-blockingly and if `Poll::Pending`, spawns the host task onto `LocalTaskSpawner`
+    // and returns `{"__webext_deferred":true}` so JS returns its synchronous Port/menuId immediately.
+    let mgr_sync = manager.clone();
+    let spawner_sync = spawner;
+    let sync_bridge: RpcBridgeFn = Rc::new(move |trusted_caller, req_json| {
+        if let Ok(call) = serde_json::from_str::<UntrustedRpcCall>(req_json) {
+            if let Some(resp) = mgr_sync.try_dispatch_sync_untrusted(trusted_caller, &call) {
+                return serde_json::to_string(&resp).ok();
+            }
+        }
+        let mgr = mgr_sync.clone();
+        let caller_owned = trusted_caller.clone();
+        let req_owned = req_json.to_owned();
+        let mut fut =
+            Box::pin(async move { mgr.dispatch_untrusted_json(&caller_owned, &req_owned).await });
+
+        match poll_future_once(fut.as_mut()) {
+            Poll::Ready(resp_json) => Some(resp_json),
+            Poll::Pending => {
+                spawner_sync.spawn_local(Box::pin(async move {
+                    let _ = fut.await;
+                }));
+                Some(r#"{"__webext_deferred":true}"#.to_owned())
+            }
+        }
+    });
+
     let ctx_id = caller.context_id.clone();
-    let realm = Rc::new(QuickJsRealm::new(caller, &shim_js, bridge)?);
+    let realm = Rc::new(QuickJsRealm::new(
+        caller,
+        &shim_js,
+        async_bridge,
+        sync_bridge,
+    )?);
     table.borrow_mut().realms.insert(ctx_id, realm.clone());
     Ok(realm)
 }
 
-fn start_background_realm<B: BrowserHost + 'static>(
+async fn start_background_realm<B: BrowserHost + 'static>(
     table: &Rc<RefCell<RealmTable<B>>>,
     manager: &Rc<ExtensionManager<QuickJsBrowserHost<B>>>,
     ext_id: &ExtensionId,
@@ -365,24 +515,22 @@ fn start_background_realm<B: BrowserHost + 'static>(
 
     match bg_spec {
         BackgroundSpec::ServiceWorker { service_worker, .. } => {
-            let src = load_extension_script(manager, ext_id, &service_worker)?;
+            let src = load_extension_script(manager, ext_id, &service_worker).await?;
             realm.eval_file(&service_worker, &src)?;
         }
         BackgroundSpec::Scripts { scripts, .. } => {
             for script in &scripts {
-                let src = load_extension_script(manager, ext_id, script)?;
+                let src = load_extension_script(manager, ext_id, script).await?;
                 realm.eval_file(script, &src)?;
             }
         }
-        BackgroundSpec::Page { .. } => {
-            // Background HTML page parsing belongs to a DOM host; realm is ready for script injection.
-        }
+        BackgroundSpec::Page { .. } => {}
     }
 
     Ok(Some(realm))
 }
 
-fn load_extension_script<B: BrowserHost + 'static>(
+async fn load_extension_script<B: BrowserHost + 'static>(
     manager: &ExtensionManager<QuickJsBrowserHost<B>>,
     ext_id: &ExtensionId,
     rel_path: &str,
@@ -393,7 +541,7 @@ fn load_extension_script<B: BrowserHost + 'static>(
         }
     }
     if let Some(assets) = manager.host().assets() {
-        return block_on_reentrant(assets.read_text(ext_id, rel_path));
+        return assets.read_text(ext_id, rel_path).await;
     }
     Err(WebExtError::NotFound(format!(
         "script '{rel_path}' not found for extension '{ext_id}'"
