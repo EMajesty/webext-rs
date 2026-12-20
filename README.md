@@ -56,8 +56,9 @@ An independent, engine-agnostic **WebExtension (Manifest V2 & V3) compatibility 
 | --- | --- |
 | `webext-core` | Pure spec data models (21 API namespaces), MV2 & MV3 `NormalizedManifest` parser & localizer, `MatchPattern` matcher, `PermissionState`, `LocaleCatalog`, `ExtensionPackage` loader (directory / `.zip` / `.xpi` / `.crx` v2 & v3 with Chrome ID derivation & path-traversal protection), `DnrEngine` (primary actions + additive `ModifyHeaders`), `WebRequest` filter/merge helpers, and `UntrustedRpcCall`/`RpcResponse`/`EventPacket` protocol types. |
 | `webext-host` | Executor-agnostic `?Send` async trait interfaces (`BrowserHost` + 19 modular subsystem traits) implemented by browser engines — works directly on single-threaded main loops (GTK/WebKitGTK, Gecko, QuickJS) without mandatory `Send + Sync`. Unimplemented optional subsystems default to `None` and cleanly return `ErrorCode::UnsupportedApi`. |
-| `webext-runtime` | `ExtensionManager`, `RpcDispatcher`, trusted host-bound caller enforcement, pure synchronous fast-path dispatch, permission/quota/context enforcement, MV2/MV3 compatibility (`action`/`browserAction`/`pageAction`, `menus`/`contextMenus`, `tabs.executeScript`/`insertCSS` → `ScriptingHost`), custom extension URL protocol resolver, per-realm scoped `webRequest` blocking dispatch, async `sendMessage`/`sendResponse` & sync `Port` messaging, `RuntimeSnapshot` persistence, `management.*`, and `generate_js_bridge_shim`. |
-| `webext-quickjs` | Real QuickJS (`rquickjs`) execution engine, isolated JS realms (`QuickJsRealm`), non-blocking cooperative `LocalTaskSpawner` / `LocalTaskQueue` (zero `thread::park()`), MV2/MV3 background script & service-worker lifecycle with suspension/auto-wake (`QuickJsExtensionRunner`), and executable JavaScript conformance tests. |
+| `webext-runtime` | `ExtensionManager`, `RpcDispatcher`, trusted host-bound caller enforcement, pure sync fast-path dispatch, permission/quota/context enforcement, MV2/MV3 compatibility, custom extension URL protocol resolver, per-realm scoped `webRequest` blocking dispatch, real HTTP/1.1 interception (`HttpNetworkPipeline`), on-disk `FileStorageHost` & `ExtensionRegistry`, async `sendMessage`/`sendResponse` & sync `Port` messaging, `RuntimeSnapshot` persistence, `management.*`, and `generate_js_bridge_shim`. |
+| `webext-quickjs` | Real QuickJS (`rquickjs`) execution engine, isolated JS realms (`QuickJsRealm`), shared DOM with `MAIN` vs `ISOLATED` world isolation (`PageMainWorld`/`SharedDom`), non-blocking cooperative `LocalTaskSpawner` / `LocalTaskQueue` (zero `thread::park()`), MV2/MV3 background script & service-worker lifecycle with suspension/auto-wake, and executable conformance + third-party extension suites. |
+| `webext-webkitgtk` | WebKitGTK 6.0 / GTK4 reference browser integration: headless WebKit `UserContentManager` isolated-world shim, `webext://` URI scheme adapter, single-threaded `WebKitBrowserHost` backed by `FileStorageHost`, and optional `--features gtk4-webkit6` GUI browser wired to `glib::MainContext::default().spawn_local`. |
 | `webext-mock` | Complete in-memory reference implementation (`MockBrowser`) of all `webext-host` traits plus end-to-end integration test suites. |
 
 ## Supported WebExtension APIs
@@ -119,5 +120,7 @@ cargo doc --workspace --no-deps
 Or with Nix flakes:
 
 ```bash
-nix develop
+nix develop              # Core Rust workspace + QuickJS conformance tests
+nix develop .#webkitgtk  # Adds GTK4 + WebKitGTK 6.0 + libsoup 3 for GUI browser
+cargo run -p webext-webkitgtk --features gtk4-webkit6 -- --load-extension <path>
 ```

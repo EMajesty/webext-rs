@@ -6,6 +6,7 @@ members = [
     "crates/webext-runtime",
     "crates/webext-mock",
     "crates/webext-quickjs",
+    "crates/webext-webkitgtk",
 ]
 
 [workspace.package]
@@ -33,3 +34,4 @@ webext-host = { path = "crates/webext-host" }
 webext-runtime = { path = "crates/webext-runtime" }
 webext-mock = { path = "crates/webext-mock" }
 webext-quickjs = { path = "crates/webext-quickjs" }
+webext-webkitgtk = { path = "crates/webext-webkitgtk" }

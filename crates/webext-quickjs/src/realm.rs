@@ -67,13 +67,13 @@ impl QuickJsRealm {
             let console = Object::new(ctx.clone())
                 .map_err(|e| WebExtError::Internal(format!("QuickJS console init: {e}")))?;
             let logs_for_log = console_logs.clone();
-            let log_fn = Function::new(ctx.clone(), move |msg: String| {
-                logs_for_log.borrow_mut().push(msg);
+            let log_fn = Function::new(ctx.clone(), move |msg: rquickjs::Coerced<String>| {
+                logs_for_log.borrow_mut().push(msg.0);
             })
             .map_err(|e| WebExtError::Internal(e.to_string()))?;
             let logs_for_err = console_logs.clone();
-            let err_fn = Function::new(ctx.clone(), move |msg: String| {
-                logs_for_err.borrow_mut().push(format!("[error] {msg}"));
+            let err_fn = Function::new(ctx.clone(), move |msg: rquickjs::Coerced<String>| {
+                logs_for_err.borrow_mut().push(format!("[error] {}", msg.0));
             })
             .map_err(|e| WebExtError::Internal(e.to_string()))?;
             console
@@ -122,6 +122,10 @@ impl QuickJsRealm {
         self.in_use.set(true);
         let _guard = InUseGuard(&self.in_use);
         self.context.with(f)
+    }
+
+    pub(crate) fn with_raw_ctx<R>(&self, f: impl FnOnce(Ctx<'_>) -> R) -> R {
+        self.with_ctx(f)
     }
 
     /// Resolves a previously pending async RPC call inside this realm by invoking

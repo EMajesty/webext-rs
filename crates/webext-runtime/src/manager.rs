@@ -334,6 +334,25 @@ impl<H: BrowserHost> ExtensionManager<H> {
         self.extensions.read().unwrap().values().cloned().collect()
     }
 
+    /// Attaches (or replaces) a persisted [`ExtensionPackage`] on an already-loaded extension,
+    /// populating its locale catalog and static DNR rulesets from the package bundle.
+    pub fn attach_package(
+        &self,
+        ext_id: &ExtensionId,
+        package: Arc<ExtensionPackage>,
+    ) -> WebExtResult<()> {
+        let mut map = self.extensions.write().unwrap();
+        let ext = map
+            .get_mut(ext_id)
+            .ok_or_else(|| WebExtError::ExtensionNotFound(ext_id.to_string()))?;
+        ext.locales = package.locales.clone();
+        for (rs_id, rules) in &package.static_dnr_rulesets {
+            ext.dnr_static_rulesets.insert(rs_id.clone(), rules.clone());
+        }
+        ext.package = Some(package);
+        Ok(())
+    }
+
     /// Registers a JS context's interest in a specific event (optional optimization over extension-wide broadcast).
     pub fn register_event_listener(
         &self,

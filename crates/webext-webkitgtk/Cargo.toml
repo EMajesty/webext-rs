@@ -1,0 +1,28 @@
+[package]
+name = "webext-webkitgtk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "WebKitGTK 6.0 / GTK4 reference browser engine integration for webext-rs (headless bridge core + optional gtk4-webkit6 GUI binary)"
+
+[features]
+default = []
+# Enable the live GTK4 + WebKitGTK 6.0 GUI browser (requires gtk4 and webkitgtk-6.0 C dev libraries;
+# use `nix develop .#webkitgtk` on NixOS).
+gtk4-webkit6 = ["dep:gtk4", "dep:webkit6", "dep:glib"]
+
+[dependencies]
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+webext-core.workspace = true
+webext-host.workspace = true
+webext-quickjs.workspace = true
+webext-runtime.workspace = true
+
+glib = { version = "0.20", optional = true }
+gtk4 = { version = "0.9", optional = true }
+webkit6 = { version = "0.4", optional = true }
+
+[dev-dependencies]
+futures-executor.workspace = true

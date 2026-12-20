@@ -378,13 +378,29 @@ impl<B: BrowserHost + 'static> QuickJsExtensionRunner<B> {
     }
 
     /// Evaluates matching declarative `content_scripts` for `(tab_id, frame_id, url, run_at)`
-    /// inside isolated content-script QuickJS realms and returns the spawned realms.
+    /// inside isolated content-script QuickJS realms (optionally attached to a [`crate::dom::SharedDom`]
+    /// and [`crate::dom::PageMainWorld`] for `world: "MAIN"` scripts) and returns the spawned realms.
     pub async fn inject_content_scripts(
         &self,
         tab_id: TabId,
         frame_id: FrameId,
         url: &str,
         run_at: RunAt,
+    ) -> WebExtResult<Vec<Rc<QuickJsRealm>>> {
+        self.inject_content_scripts_with_page(tab_id, frame_id, url, run_at, None)
+            .await
+    }
+
+    /// Like [`Self::inject_content_scripts`], also binding a live [`crate::dom::PageMainWorld`]
+    /// so `ISOLATED` content scripts share the page's [`crate::dom::SharedDom`] without sharing JS
+    /// globals, while MV3 `world: "MAIN"` scripts execute inside the page's `MAIN` JS world.
+    pub async fn inject_content_scripts_with_page(
+        &self,
+        tab_id: TabId,
+        frame_id: FrameId,
+        url: &str,
+        run_at: RunAt,
+        page: Option<&crate::dom::PageMainWorld>,
     ) -> WebExtResult<Vec<Rc<QuickJsRealm>>> {
         let matches = self.manager.matching_content_scripts(url);
         let mut spawned = Vec::new();
@@ -396,8 +412,29 @@ impl<B: BrowserHost + 'static> QuickJsExtensionRunner<B> {
             if frame_id != FrameId::TOP_LEVEL && !cs.all_frames {
                 continue;
             }
+            // Inject declarative CSS into shared DOM if present
+            if let Some(p) = page {
+                for css_path in &cs.css {
+                    if let Ok(css_src) = load_extension_script(&self.manager, &ext_id, css_path).await {
+                        p.dom.borrow_mut().injected_css.push(css_src);
+                    }
+                }
+            }
+            if cs.world == webext_core::api::scripting::ExecutionWorld::Main {
+                if let Some(p) = page {
+                    for js_path in &cs.js {
+                        let source = load_extension_script(&self.manager, &ext_id, js_path).await?;
+                        let _ = p.eval_json(&source)?;
+                    }
+                }
+                continue;
+            }
+
             let caller = CallerContext::content_script(ext_id.clone(), tab_id, frame_id, url);
             let realm = self.open_realm(caller)?;
+            if let Some(p) = page {
+                crate::dom::attach_shared_dom(&realm, p.dom.clone())?;
+            }
             for js_path in &cs.js {
                 let source = load_extension_script(&self.manager, &ext_id, js_path).await?;
                 realm.eval_file(js_path, &source)?;
