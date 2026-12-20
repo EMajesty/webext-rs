@@ -433,6 +433,28 @@ impl NormalizedManifest {
             raw,
         })
     }
+
+    /// Returns a copy of this manifest with all `__MSG_<key>__` placeholders resolved against `catalog`.
+    pub fn localize(
+        &self,
+        catalog: &crate::i18n::LocaleCatalog,
+        ui_locale: &str,
+        extension_id: &str,
+    ) -> Self {
+        let loc = |s: &str| catalog.localize_string(s, ui_locale, extension_id);
+        let mut out = self.clone();
+        out.name = loc(&out.name);
+        out.short_name = out.short_name.as_deref().map(&loc);
+        out.description = out.description.as_deref().map(&loc);
+        out.homepage_url = out.homepage_url.as_deref().map(&loc);
+        if let Some(action) = out.action.as_mut() {
+            action.default_title = action.default_title.as_deref().map(&loc);
+        }
+        for cmd in out.commands.values_mut() {
+            cmd.description = cmd.description.as_deref().map(&loc);
+        }
+        out
+    }
 }
 
 #[derive(Debug, Deserialize)]

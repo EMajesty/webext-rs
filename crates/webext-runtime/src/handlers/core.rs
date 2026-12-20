@@ -55,6 +55,8 @@ pub async fn dispatch_runtime<H: BrowserHost>(
                 #[serde(default)]
                 extension_id: Option<ExtensionId>,
                 message: Value,
+                #[serde(default)]
+                expect_response: bool,
             }
             let parsed: SendMsgArgs =
                 RpcDispatcher::<H>::parse_args("runtime.sendMessage", args)?;
@@ -67,10 +69,56 @@ pub async fn dispatch_runtime<H: BrowserHost>(
             } else {
                 "runtime.onMessageExternal"
             };
-            d.manager
-                .emit_to_extension(&target_ext, event, vec![parsed.message, json!(sender)])
-                .await?;
-            Ok(json!({ "delivered": true }))
+            if parsed.expect_response {
+                let (msg_id, rx) = d.manager.messaging.write().unwrap().register_pending_message();
+                let meta = json!({ "messageId": msg_id });
+                if let Err(e) = d
+                    .manager
+                    .emit_to_extension(&target_ext, event, vec![parsed.message, json!(sender), meta])
+                    .await
+                {
+                    d.manager
+                        .messaging
+                        .write()
+                        .unwrap()
+                        .cancel_pending_message(msg_id);
+                    return Err(e);
+                }
+                match rx.await {
+                    Ok(Ok(reply)) => Ok(reply),
+                    Ok(Err(err_msg)) => Err(WebExtError::HostError(err_msg)),
+                    Err(_) => Ok(Value::Null),
+                }
+            } else {
+                d.manager
+                    .emit_to_extension(&target_ext, event, vec![parsed.message, json!(sender)])
+                    .await?;
+                Ok(json!({ "delivered": true }))
+            }
+        }
+        "messageResponse" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct MsgRespArgs {
+                message_id: u64,
+                #[serde(default)]
+                response: Value,
+                #[serde(default)]
+                error: Option<String>,
+            }
+            let parsed: MsgRespArgs =
+                RpcDispatcher::<H>::parse_args("runtime.messageResponse", args)?;
+            let res = match parsed.error {
+                Some(err) => Err(err),
+                None => Ok(parsed.response),
+            };
+            let resolved = d
+                .manager
+                .messaging
+                .write()
+                .unwrap()
+                .resolve_pending_message(parsed.message_id, res);
+            Ok(json!({ "resolved": resolved }))
         }
         "sendNativeMessage" => {
             d.require_api_permission(
@@ -251,6 +299,60 @@ pub async fn dispatch_storage<H: BrowserHost>(
                 });
             }
             let items: HashMap<String, Value> = RpcDispatcher::<H>::parse_args(&full_method, args)?;
+            // Enforce WebExtension storage quotas
+            let quota =
+                area.default_quota(ext.permissions.has_api(&ApiPermission::UnlimitedStorage));
+            let mut incoming_bytes = 0usize;
+            for (k, v) in &items {
+                let item_bytes = k.len() + serde_json::to_string(v)?.len();
+                if let Some(per_item) = quota.quota_bytes_per_item {
+                    if item_bytes > per_item {
+                        return Err(WebExtError::QuotaExceeded {
+                            area: area.as_str().to_owned(),
+                            reason: format!(
+                                "item '{k}' ({item_bytes} bytes) exceeds per-item limit of {per_item} bytes"
+                            ),
+                        });
+                    }
+                }
+                incoming_bytes = incoming_bytes.saturating_add(item_bytes);
+            }
+            if quota.quota_bytes < usize::MAX || quota.max_items.is_some() {
+                let existing = storage.get(&ext.id, area, StorageKeys::All).await?;
+                let mut total_bytes = 0usize;
+                let mut key_count = existing.len();
+                for (k, v) in &existing {
+                    if !items.contains_key(k) {
+                        total_bytes = total_bytes
+                            .saturating_add(k.len() + serde_json::to_string(v)?.len());
+                    }
+                }
+                for k in items.keys() {
+                    if !existing.contains_key(k) {
+                        key_count += 1;
+                    }
+                }
+                total_bytes = total_bytes.saturating_add(incoming_bytes);
+                if total_bytes > quota.quota_bytes {
+                    return Err(WebExtError::QuotaExceeded {
+                        area: area.as_str().to_owned(),
+                        reason: format!(
+                            "total storage size ({total_bytes} bytes) exceeds quota ({} bytes)",
+                            quota.quota_bytes
+                        ),
+                    });
+                }
+                if let Some(max_items) = quota.max_items {
+                    if key_count > max_items {
+                        return Err(WebExtError::QuotaExceeded {
+                            area: area.as_str().to_owned(),
+                            reason: format!(
+                                "item count ({key_count}) exceeds max_items ({max_items})"
+                            ),
+                        });
+                    }
+                }
+            }
             let changes = storage.set(&ext.id, area, items).await?;
             if !changes.is_empty() {
                 d.manager

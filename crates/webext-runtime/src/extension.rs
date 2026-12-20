@@ -1,11 +1,15 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use webext_core::api::dnr::DnrRule;
+use webext_core::api::web_request::WebRequestListenerSpec;
 use webext_core::{
-    ExtensionId, LocaleCatalog, NormalizedManifest, PermissionState, RuleId, TabId,
+    ExtensionId, ExtensionPackage, LocaleCatalog, NormalizedManifest, PermissionState, RuleId,
+    TabId,
 };
 
 /// Lifecycle state of an installed WebExtension.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ExtensionState {
     Enabled,
     Disabled,
@@ -14,7 +18,7 @@ pub enum ExtensionState {
 /// Options supplied when installing or updating an extension in [`crate::ExtensionManager`].
 #[derive(Debug, Clone, Default)]
 pub struct InstallOptions {
-    /// Explicit extension ID override (otherwise uses `browser_specific_settings.gecko.id` or generates one).
+    /// Explicit extension ID override (otherwise uses `browser_specific_settings.gecko.id`, CRX ID, or generates one).
     pub id: Option<ExtensionId>,
     /// Marks the extension as temporarily loaded (e.g., unpacked developer mode).
     pub temporary: bool,
@@ -22,6 +26,8 @@ pub struct InstallOptions {
     pub locales: Option<LocaleCatalog>,
     /// Pre-loaded static DNR rulesets keyed by ruleset ID from the manifest.
     pub static_dnr_rulesets: HashMap<String, Vec<DnrRule>>,
+    /// Optional attached package archive/directory for serving `webext://` assets directly.
+    pub package: Option<Arc<ExtensionPackage>>,
 }
 
 /// Runtime state of a loaded WebExtension managed by [`crate::ExtensionManager`].
@@ -33,14 +39,18 @@ pub struct LoadedExtension {
     pub temporary: bool,
     pub permissions: PermissionState,
     pub locales: LocaleCatalog,
+    /// Optional packaged asset bundle (from unpacked dir / `.zip` / `.xpi` / `.crx`).
+    pub package: Option<Arc<ExtensionPackage>>,
     /// Static DNR rulesets declared in manifest.
     pub dnr_static_rulesets: HashMap<String, Vec<DnrRule>>,
     /// Currently enabled static DNR ruleset IDs.
     pub dnr_enabled_static_ids: HashSet<String>,
-    /// Dynamic DNR rules (persist across sessions in real browsers).
+    /// Dynamic DNR rules (persisted across sessions via snapshots).
     pub dnr_dynamic_rules: HashMap<RuleId, DnrRule>,
     /// Session-scoped DNR rules (cleared on browser restart).
     pub dnr_session_rules: HashMap<RuleId, DnrRule>,
+    /// Registered `webRequest` listeners keyed by listener ID.
+    pub web_request_listeners: HashMap<String, WebRequestListenerSpec>,
     /// Tabs temporarily granted host access via `activeTab` user gesture.
     pub active_tab_grants: HashSet<TabId>,
 }

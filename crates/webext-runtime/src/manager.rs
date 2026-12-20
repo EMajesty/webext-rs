@@ -3,24 +3,38 @@ use crate::events::{dispatch_packets, EventRouter};
 use crate::extension::{ExtensionState, InstallOptions, LoadedExtension};
 use crate::js_bridge::{generate_js_bridge_shim, JsBridgeConfig};
 use crate::messaging::MessagingHub;
+use crate::snapshot::{ExtensionSnapshot, RuntimeSnapshot};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use webext_core::api::alarms::Alarm;
 use webext_core::api::cookies::CookieChangeInfo;
-use webext_core::api::dnr::{DnrEngine, DnrMatchOutcome, DnrRule};
+use webext_core::api::dnr::{DnrEngine, DnrEvaluation, DnrMatchOutcome, DnrRule};
+use webext_core::api::downloads::DownloadItem;
 use webext_core::api::menus::MenuOnClickData;
 use webext_core::api::runtime::{InstalledDetails, OnInstalledReason};
 use webext_core::api::tabs::Tab;
-use webext_core::api::web_request::WebRequestDetails;
+use webext_core::api::web_navigation::{NavigationDetails, NavigationEventType};
+use webext_core::api::web_request::{WebRequestDetails, WebRequestListenerSpec, WebRequestStage};
 use webext_core::match_pattern::glob_match;
 use webext_core::{
-    ApiPermission, CallerContext, ContentScriptManifest, ContextId, EventPacket, ExtensionId,
-    LocaleCatalog, ManifestVersion, NormalizedManifest, PermissionState, RpcRequest, RpcResponse,
-    TabId, WebExtError, WebExtResult,
+    guess_mime_type, normalize_rel_path, ApiPermission, CallerContext, ContentScriptManifest,
+    ContextId, EventPacket, ExtensionId, ExtensionPackage, LocaleCatalog, ManifestVersion,
+    NormalizedManifest, PermissionState, RpcRequest, RpcResponse, TabId, WebExtError, WebExtResult,
 };
 use webext_host::BrowserHost;
+
+/// Resolved asset payload returned by [`ExtensionManager::resolve_extension_url`]
+/// for browser engines implementing custom `webext://` / `chrome-extension://` / `moz-extension://`
+/// protocol handlers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAsset {
+    pub extension_id: ExtensionId,
+    pub path: String,
+    pub mime_type: &'static str,
+    pub bytes: Vec<u8>,
+}
 
 /// Central WebExtension lifecycle manager, event broadcaster, DNR evaluator, and RPC coordinator.
 ///
@@ -58,6 +72,24 @@ impl<H: BrowserHost> ExtensionManager<H> {
     ) -> WebExtResult<ExtensionId> {
         let manifest = NormalizedManifest::parse_json(manifest_json)?;
         self.install(manifest, options).await
+    }
+
+    /// Installs a complete [`ExtensionPackage`] (loaded from a directory, `.zip`, `.xpi`, or `.crx`),
+    /// attaching its locales, static DNR rulesets, derived ID, and asset bundle automatically.
+    pub async fn install_package(
+        &self,
+        package: ExtensionPackage,
+        temporary: bool,
+    ) -> WebExtResult<ExtensionId> {
+        let pkg = Arc::new(package);
+        let opts = InstallOptions {
+            id: pkg.derived_id.clone(),
+            temporary,
+            locales: Some(pkg.locales.clone()),
+            static_dnr_rulesets: pkg.static_dnr_rulesets.clone(),
+            package: Some(pkg.clone()),
+        };
+        self.install(pkg.manifest.clone(), opts).await
     }
 
     /// Installs a parsed [`NormalizedManifest`], optionally loading packaged locales & static DNR rulesets,
@@ -122,17 +154,22 @@ impl<H: BrowserHost> ExtensionManager<H> {
             manifest.optional_permissions.clone(),
         );
 
+        let ui_locale = self.host.runtime().ui_locale();
+        let localized_manifest = manifest.localize(&locales, &ui_locale, ext_id.as_str());
+
         let loaded = LoadedExtension {
             id: ext_id.clone(),
-            manifest,
+            manifest: localized_manifest,
             state: ExtensionState::Enabled,
             temporary: options.temporary,
             permissions,
             locales,
+            package: options.package,
             dnr_static_rulesets,
             dnr_enabled_static_ids,
             dnr_dynamic_rules: HashMap::new(),
             dnr_session_rules: HashMap::new(),
+            web_request_listeners: HashMap::new(),
             active_tab_grants: HashSet::new(),
         };
 
@@ -371,8 +408,16 @@ impl<H: BrowserHost> ExtensionManager<H> {
     }
 
     /// Evaluates an outgoing network request against all active `declarativeNetRequest` rules
-    /// across all enabled extensions.
+    /// across all enabled extensions, returning the primary winning outcome.
     pub fn evaluate_dnr(&self, request: &WebRequestDetails) -> Option<DnrMatchOutcome> {
+        let eval = self.evaluate_dnr_full(request);
+        eval.primary_action
+            .or_else(|| eval.matched_rules.into_iter().next())
+    }
+
+    /// Evaluates an outgoing network request against all active `declarativeNetRequest` rules
+    /// across all enabled extensions, returning both the primary action and additive `ModifyHeaders` operations.
+    pub fn evaluate_dnr_full(&self, request: &WebRequestDetails) -> DnrEvaluation {
         let map = self.extensions.read().unwrap();
         let mut rules: Vec<(ExtensionId, DnrRule)> = Vec::new();
         for ext in map.values() {
@@ -392,7 +437,205 @@ impl<H: BrowserHost> ExtensionManager<H> {
                 rules.push((ext.id.clone(), r.clone()));
             }
         }
-        DnrEngine::evaluate(request, rules.iter().map(|(id, r)| (id, r)))
+        DnrEngine::evaluate_all(request, rules.iter().map(|(id, r)| (id, r)))
+    }
+
+    /// Returns all registered `webRequest` listeners across enabled extensions that match
+    /// `stage`, `request`, and have host permission for `request.url`.
+    pub fn matching_web_request_listeners(
+        &self,
+        stage: WebRequestStage,
+        request: &WebRequestDetails,
+    ) -> Vec<(ExtensionId, WebRequestListenerSpec)> {
+        let map = self.extensions.read().unwrap();
+        let mut matches = Vec::new();
+        for ext in map.values() {
+            if !ext.is_enabled()
+                || !ext.permissions.has_api(&ApiPermission::WebRequest)
+                || !ext.permissions.has_host_str(&request.url)
+            {
+                continue;
+            }
+            for spec in ext.web_request_listeners.values() {
+                if spec.stage == stage && spec.filter.matches(request) {
+                    matches.push((ext.id.clone(), spec.clone()));
+                }
+            }
+        }
+        matches
+    }
+
+    /// Resolves an extension-origin URL (e.g. `webext://<id>/assets/icon.png`) into raw bytes
+    /// and a MIME type, enforcing extension enabled state, path-traversal safety, and
+    /// `web_accessible_resources` when requested from a non-extension web origin.
+    pub async fn resolve_extension_url(
+        &self,
+        url_str: &str,
+        requester_origin_url: Option<&str>,
+    ) -> WebExtResult<ResolvedAsset> {
+        let scheme = self.host.runtime().extension_url_scheme();
+        let prefix = format!("{scheme}://");
+        let after_scheme = url_str.strip_prefix(&prefix).ok_or_else(|| {
+            WebExtError::invalid_args(
+                "resolve_extension_url",
+                format!("expected URL starting with '{prefix}'"),
+            )
+        })?;
+        // Split authority (which may be a Gecko email-style ID containing '@', a UUID, or Chrome ID)
+        // from the path/query/fragment component.
+        let (authority, raw_path_and_query) = after_scheme.split_once('/').ok_or_else(|| {
+            WebExtError::invalid_args(
+                "resolve_extension_url",
+                "extension URL missing asset path after '/'",
+            )
+        })?;
+        if authority.is_empty() {
+            return Err(WebExtError::invalid_args(
+                "resolve_extension_url",
+                "missing extension id in URL",
+            ));
+        }
+        let raw_path = raw_path_and_query
+            .split(['?', '#'])
+            .next()
+            .unwrap_or(raw_path_and_query);
+        let ext_id = ExtensionId::new(authority);
+        let rel_path = normalize_rel_path(raw_path)?;
+
+        // Check enabled state, web_accessible_resources, and package attachment
+        let pkg_opt = {
+            let map = self.extensions.read().unwrap();
+            let ext = map
+                .get(&ext_id)
+                .ok_or_else(|| WebExtError::ExtensionNotFound(ext_id.to_string()))?;
+            if !ext.is_enabled() {
+                return Err(WebExtError::ExtensionDisabled(ext_id.to_string()));
+            }
+            if let Some(req_url) = requester_origin_url {
+                let own_prefix = format!("{scheme}://{}/", ext_id.as_str());
+                if !req_url.starts_with(&own_prefix) {
+                    let allowed = ext.manifest.web_accessible_resources.iter().any(|rule| {
+                        rule.resources
+                            .iter()
+                            .any(|pat| glob_match(pat.trim_start_matches('/'), &rel_path))
+                            && rule.matches.matches_str(req_url)
+                    });
+                    if !allowed {
+                        return Err(WebExtError::HostPermissionDenied {
+                            url: url_str.to_owned(),
+                        });
+                    }
+                }
+            }
+            ext.package.clone()
+        };
+
+        let bytes = if let Some(pkg) = pkg_opt {
+            pkg.read_bytes(&rel_path)?.to_vec()
+        } else if let Some(assets) = self.host.assets() {
+            assets.read_bytes(&ext_id, &rel_path).await?
+        } else {
+            return Err(WebExtError::NotFound(format!(
+                "no asset loader or package attached for '{ext_id}'"
+            )));
+        };
+
+        Ok(ResolvedAsset {
+            extension_id: ext_id,
+            mime_type: guess_mime_type(&rel_path),
+            path: rel_path,
+            bytes,
+        })
+    }
+
+    /// Exports a serializable snapshot of all non-temporary installed extensions, their enabled
+    /// state, granted optional permissions, enabled static DNR rulesets, and dynamic DNR rules.
+    pub fn export_snapshot(&self) -> RuntimeSnapshot {
+        let map = self.extensions.read().unwrap();
+        let mut extensions: Vec<ExtensionSnapshot> = map
+            .values()
+            .filter(|e| !e.temporary)
+            .map(|e| {
+                let mut enabled_static: Vec<String> =
+                    e.dnr_enabled_static_ids.iter().cloned().collect();
+                enabled_static.sort();
+                let mut dynamic_rules: Vec<DnrRule> =
+                    e.dnr_dynamic_rules.values().cloned().collect();
+                dynamic_rules.sort_by_key(|r| r.id);
+                ExtensionSnapshot {
+                    id: e.id.clone(),
+                    manifest: e.manifest.clone(),
+                    state: e.state,
+                    temporary: e.temporary,
+                    optional_granted_permissions: e.permissions.optional_granted.clone(),
+                    enabled_static_dnr_rulesets: enabled_static,
+                    dynamic_dnr_rules: dynamic_rules,
+                }
+            })
+            .collect();
+        extensions.sort_by(|a, b| a.id.cmp(&b.id));
+        RuntimeSnapshot {
+            version: RuntimeSnapshot::CURRENT_VERSION,
+            extensions,
+        }
+    }
+
+    /// Restores extensions and persistent permissions/DNR state from a [`RuntimeSnapshot`]
+    /// (without re-firing `runtime.onInstalled`).
+    pub async fn restore_snapshot(&self, snapshot: RuntimeSnapshot) -> WebExtResult<()> {
+        for snap in snapshot.extensions {
+            let mut perms = PermissionState::new(
+                snap.manifest.required_permissions.clone(),
+                snap.manifest.optional_permissions.clone(),
+            );
+            perms.optional_granted = snap.optional_granted_permissions;
+
+            let mut locales = LocaleCatalog::new(snap.manifest.default_locale.clone());
+            if let (Some(assets), Some(def)) = (
+                self.host.assets(),
+                snap.manifest.default_locale.as_deref(),
+            ) {
+                let path = format!("_locales/{def}/messages.json");
+                if let Ok(json) = assets.read_text(&snap.id, &path).await {
+                    let _ = locales.add_locale_json(def, &json);
+                }
+            }
+
+            let mut dnr_static_rulesets = HashMap::new();
+            if let Some(assets) = self.host.assets() {
+                for rs in &snap.manifest.dnr_rulesets {
+                    if let Ok(json) = assets.read_text(&snap.id, &rs.path).await {
+                        if let Ok(rules) = serde_json::from_str::<Vec<DnrRule>>(&json) {
+                            dnr_static_rulesets.insert(rs.id.clone(), rules);
+                        }
+                    }
+                }
+            }
+
+            let dnr_dynamic_rules = snap
+                .dynamic_dnr_rules
+                .into_iter()
+                .map(|r| (r.id, r))
+                .collect();
+
+            let loaded = LoadedExtension {
+                id: snap.id.clone(),
+                manifest: snap.manifest,
+                state: snap.state,
+                temporary: snap.temporary,
+                permissions: perms,
+                locales,
+                package: None,
+                dnr_static_rulesets,
+                dnr_enabled_static_ids: snap.enabled_static_dnr_rulesets.into_iter().collect(),
+                dnr_dynamic_rules,
+                dnr_session_rules: HashMap::new(),
+                web_request_listeners: HashMap::new(),
+                active_tab_grants: HashSet::new(),
+            };
+            self.extensions.write().unwrap().insert(snap.id, loaded);
+        }
+        Ok(())
     }
 
     // --- Browser-to-Extension Event Notification Helpers ---
@@ -570,6 +813,125 @@ impl<H: BrowserHost> ExtensionManager<H> {
             .collect();
         for id in targets {
             self.emit_to_extension(&id, "cookies.onChanged", vec![json!(change)])
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Notifies enabled extensions with `webNavigation` permission of a navigation lifecycle event.
+    pub async fn notify_navigation_event(
+        &self,
+        event_type: NavigationEventType,
+        details: NavigationDetails,
+    ) -> WebExtResult<()> {
+        let targets: Vec<ExtensionId> = self
+            .extensions
+            .read()
+            .unwrap()
+            .values()
+            .filter(|e| e.is_enabled() && e.permissions.has_api(&ApiPermission::WebNavigation))
+            .map(|e| e.id.clone())
+            .collect();
+        let ev_name = event_type.event_name();
+        for id in targets {
+            self.emit_to_extension(&id, ev_name, vec![json!(details)])
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Notifies an extension that one of its keyboard shortcuts fired (`commands.onCommand`),
+    /// granting `activeTab` for `tab` if provided.
+    pub async fn notify_command(
+        &self,
+        ext_id: &ExtensionId,
+        command_name: &str,
+        tab: Option<&Tab>,
+    ) -> WebExtResult<()> {
+        if let Some(t) = tab {
+            let _ = self.grant_active_tab(ext_id, t.id);
+        }
+        let args = match tab {
+            Some(t) => vec![json!(command_name), json!(t)],
+            None => vec![json!(command_name)],
+        };
+        self.emit_to_extension(ext_id, "commands.onCommand", args)
+            .await
+    }
+
+    /// Notifies an extension that the user clicked one of its notifications (`notifications.onClicked`).
+    pub async fn notify_notification_clicked(
+        &self,
+        ext_id: &ExtensionId,
+        notification_id: &str,
+    ) -> WebExtResult<()> {
+        self.emit_to_extension(
+            ext_id,
+            "notifications.onClicked",
+            vec![json!(notification_id)],
+        )
+        .await
+    }
+
+    /// Notifies an extension that a notification was closed (`notifications.onClosed`).
+    pub async fn notify_notification_closed(
+        &self,
+        ext_id: &ExtensionId,
+        notification_id: &str,
+        by_user: bool,
+    ) -> WebExtResult<()> {
+        self.emit_to_extension(
+            ext_id,
+            "notifications.onClosed",
+            vec![json!(notification_id), json!(by_user)],
+        )
+        .await
+    }
+
+    /// Notifies an extension that a notification action button was clicked (`notifications.onButtonClicked`).
+    pub async fn notify_notification_button_clicked(
+        &self,
+        ext_id: &ExtensionId,
+        notification_id: &str,
+        button_index: usize,
+    ) -> WebExtResult<()> {
+        self.emit_to_extension(
+            ext_id,
+            "notifications.onButtonClicked",
+            vec![json!(notification_id), json!(button_index)],
+        )
+        .await
+    }
+
+    /// Notifies enabled extensions with `downloads` permission of a newly created download (`downloads.onCreated`).
+    pub async fn notify_download_created(&self, item: &DownloadItem) -> WebExtResult<()> {
+        let targets: Vec<ExtensionId> = self
+            .extensions
+            .read()
+            .unwrap()
+            .values()
+            .filter(|e| e.is_enabled() && e.permissions.has_api(&ApiPermission::Downloads))
+            .map(|e| e.id.clone())
+            .collect();
+        for id in targets {
+            self.emit_to_extension(&id, "downloads.onCreated", vec![json!(item)])
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Notifies enabled extensions with `downloads` permission of a download delta (`downloads.onChanged`).
+    pub async fn notify_download_changed(&self, delta: Value) -> WebExtResult<()> {
+        let targets: Vec<ExtensionId> = self
+            .extensions
+            .read()
+            .unwrap()
+            .values()
+            .filter(|e| e.is_enabled() && e.permissions.has_api(&ApiPermission::Downloads))
+            .map(|e| e.id.clone())
+            .collect();
+        for id in targets {
+            self.emit_to_extension(&id, "downloads.onChanged", vec![delta.clone()])
                 .await?;
         }
         Ok(())

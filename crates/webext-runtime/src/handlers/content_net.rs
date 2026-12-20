@@ -119,12 +119,20 @@ pub async fn dispatch_web_request<H: BrowserHost>(
             if spec.extra_info_spec.iter().any(|s| s == "blocking") {
                 d.require_api_permission(ext, ApiPermission::WebRequestBlocking, &full)?;
             }
-            wr.add_listener(&ext.id, spec).await?;
+            wr.add_listener(&ext.id, spec.clone()).await?;
+            if let Some(loaded) = d.manager.extensions.write().unwrap().get_mut(&ext.id) {
+                loaded
+                    .web_request_listeners
+                    .insert(spec.listener_id.clone(), spec);
+            }
             Ok(Value::Null)
         }
         "removeListener" => {
             let listener_id: String = RpcDispatcher::<H>::parse_args(&full, args)?;
             wr.remove_listener(&ext.id, &listener_id).await?;
+            if let Some(loaded) = d.manager.extensions.write().unwrap().get_mut(&ext.id) {
+                loaded.web_request_listeners.remove(&listener_id);
+            }
             Ok(Value::Null)
         }
         "handlerBehaviorChanged" => {

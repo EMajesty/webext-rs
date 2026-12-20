@@ -1,4 +1,4 @@
-use crate::api::web_request::{ResourceType, WebRequestDetails};
+use crate::api::web_request::{HttpHeader, ResourceType, WebRequestDetails};
 use crate::id::{ExtensionId, RuleId};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -158,59 +158,160 @@ pub struct DnrMatchOutcome {
     pub resolved_redirect_url: Option<String>,
 }
 
+/// Complete result of evaluating all matching DNR rules for a single network request,
+/// including both the primary winning action and additive `ModifyHeaders` operations.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DnrEvaluation {
+    /// Winning non-header action (`Block`, `Allow`, `AllowAllRequests`, `Redirect`, `UpgradeScheme`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_action: Option<DnrMatchOutcome>,
+    /// Additive request header modifications sorted from highest to lowest priority.
+    #[serde(default)]
+    pub request_headers: Vec<ModifyHeaderInfo>,
+    /// Additive response header modifications sorted from highest to lowest priority.
+    #[serde(default)]
+    pub response_headers: Vec<ModifyHeaderInfo>,
+    /// Every matching rule outcome (useful for `declarativeNetRequestFeedback` debugging).
+    #[serde(default)]
+    pub matched_rules: Vec<DnrMatchOutcome>,
+}
+
 /// Engine-independent `declarativeNetRequest` rule evaluator.
 ///
-/// Browser engines can call [`DnrEngine::evaluate`] (or via `ExtensionManager::evaluate_dnr`)
+/// Browser engines can call [`DnrEngine::evaluate`] or [`DnrEngine::evaluate_all`]
+/// (or via `ExtensionManager::evaluate_dnr` / `evaluate_dnr_full`)
 /// on outgoing network requests to apply MV3 declarative blocking, redirects, scheme upgrades,
 /// allowlists, and header modifications without executing extension JS.
 pub struct DnrEngine;
 
 impl DnrEngine {
     /// Evaluates a request against `(extension_id, rule)` pairs and returns the highest-priority
-    /// winning action plus any matching `ModifyHeaders` rules.
+    /// winning action.
     pub fn evaluate<'a>(
         request: &WebRequestDetails,
         rules: impl IntoIterator<Item = (&'a ExtensionId, &'a DnrRule)>,
     ) -> Option<DnrMatchOutcome> {
-        let parsed_url = Url::parse(&request.url).ok()?;
+        let full = Self::evaluate_all(request, rules);
+        full.primary_action
+            .or_else(|| full.matched_rules.into_iter().next())
+    }
+
+    /// Evaluates all matching DNR rules for `request`, separating the winning primary action
+    /// from additive `ModifyHeaders` modifications (which are skipped if an `Allow`/`AllowAllRequests`
+    /// rule of equal or higher priority wins).
+    pub fn evaluate_all<'a>(
+        request: &WebRequestDetails,
+        rules: impl IntoIterator<Item = (&'a ExtensionId, &'a DnrRule)>,
+    ) -> DnrEvaluation {
+        let Ok(parsed_url) = Url::parse(&request.url) else {
+            return DnrEvaluation::default();
+        };
         let initiator_url = request
             .initiator
             .as_deref()
             .and_then(|s| Url::parse(s).ok());
 
-        let mut best: Option<DnrMatchOutcome> = None;
+        let mut matched: Vec<DnrMatchOutcome> = Vec::new();
 
         for (ext_id, rule) in rules {
             if !condition_matches(&rule.condition, request, &parsed_url, initiator_url.as_ref()) {
                 continue;
             }
-
-            let resolved_redirect_url =
-                resolve_redirect(ext_id, rule, &request.url, &parsed_url);
-
-            let candidate = DnrMatchOutcome {
+            let resolved_redirect_url = resolve_redirect(ext_id, rule, &request.url, &parsed_url);
+            matched.push(DnrMatchOutcome {
                 extension_id: ext_id.clone(),
                 rule_id: rule.id,
                 priority: rule.priority,
                 action: rule.action.clone(),
                 resolved_redirect_url,
-            };
+            });
+        }
 
-            let replace = match &best {
-                None => true,
-                Some(curr) => {
-                    candidate.priority > curr.priority
-                        || (candidate.priority == curr.priority
-                            && candidate.action.action_type.tie_break_rank()
-                                > curr.action.action_type.tie_break_rank())
+        // Sort highest priority first, then spec tie-break rank.
+        matched.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| {
+                    b.action
+                        .action_type
+                        .tie_break_rank()
+                        .cmp(&a.action.action_type.tie_break_rank())
+                })
+                .then_with(|| a.rule_id.cmp(&b.rule_id))
+        });
+
+        let primary_action = matched
+            .iter()
+            .find(|m| m.action.action_type != RuleActionType::ModifyHeaders)
+            .cloned();
+
+        let allow_priority = primary_action
+            .as_ref()
+            .filter(|m| {
+                matches!(
+                    m.action.action_type,
+                    RuleActionType::Allow | RuleActionType::AllowAllRequests
+                )
+            })
+            .map(|m| m.priority);
+
+        let mut request_headers = Vec::new();
+        let mut response_headers = Vec::new();
+
+        for m in &matched {
+            if m.action.action_type != RuleActionType::ModifyHeaders {
+                continue;
+            }
+            if let Some(ap) = allow_priority {
+                if m.priority <= ap {
+                    continue;
                 }
-            };
-            if replace {
-                best = Some(candidate);
+            }
+            if let Some(reqs) = &m.action.request_headers {
+                request_headers.extend(reqs.iter().cloned());
+            }
+            if let Some(resps) = &m.action.response_headers {
+                response_headers.extend(resps.iter().cloned());
             }
         }
 
-        best
+        DnrEvaluation {
+            primary_action,
+            request_headers,
+            response_headers,
+            matched_rules: matched,
+        }
+    }
+
+    /// Applies DNR `ModifyHeaders` operations (`Set`, `Append`, `Remove`) in-place to an HTTP header list
+    /// using case-insensitive header name matching per RFC 9110.
+    pub fn apply_header_modifications(
+        headers: &mut Vec<HttpHeader>,
+        modifications: &[ModifyHeaderInfo],
+    ) {
+        for m in modifications {
+            match m.operation {
+                HeaderOperation::Remove => {
+                    headers.retain(|h| !h.name.eq_ignore_ascii_case(&m.header));
+                }
+                HeaderOperation::Set => {
+                    headers.retain(|h| !h.name.eq_ignore_ascii_case(&m.header));
+                    headers.push(HttpHeader {
+                        name: m.header.clone(),
+                        value: m.value.clone(),
+                        binary_value: None,
+                    });
+                }
+                HeaderOperation::Append => {
+                    headers.push(HttpHeader {
+                        name: m.header.clone(),
+                        value: m.value.clone(),
+                        binary_value: None,
+                    });
+                }
+            }
+        }
     }
 }
 

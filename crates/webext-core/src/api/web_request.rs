@@ -1,4 +1,5 @@
 use crate::id::{FrameId, TabId};
+use crate::match_pattern::MatchPattern;
 use serde::{Deserialize, Serialize};
 
 /// Network resource type shared across `webRequest` and `declarativeNetRequest`.
@@ -120,4 +121,54 @@ pub struct WebRequestListenerSpec {
     pub filter: RequestFilter,
     #[serde(default)]
     pub extra_info_spec: Vec<String>,
+}
+
+impl RequestFilter {
+    /// Returns true if `details` matches this listener's URL patterns, resource types, and tab filter.
+    pub fn matches(&self, details: &WebRequestDetails) -> bool {
+        if let Some(tid) = self.tab_id {
+            if details.tab_id != tid {
+                return false;
+            }
+        }
+        if let Some(types) = &self.types {
+            if !types.contains(&details.resource_type) {
+                return false;
+            }
+        }
+        if self.urls.is_empty() {
+            return true;
+        }
+        self.urls.iter().any(|raw| {
+            MatchPattern::parse(raw)
+                .map(|p| p.matches_str(&details.url))
+                .unwrap_or(false)
+        })
+    }
+}
+
+/// Merges multiple extensions' [`BlockingResponse`] decisions for a single network stage
+/// following WebExtension conflict resolution precedence:
+/// `cancel` > first `redirect_url` > header mutations (`request_headers` / `response_headers`).
+pub fn merge_blocking_responses(responses: &[BlockingResponse]) -> BlockingResponse {
+    let mut merged = BlockingResponse::default();
+    for resp in responses {
+        if resp.cancel {
+            merged.cancel = true;
+            merged.redirect_url = None;
+            return merged;
+        }
+        if merged.redirect_url.is_none() {
+            if let Some(url) = &resp.redirect_url {
+                merged.redirect_url = Some(url.clone());
+            }
+        }
+        if let Some(req_hdrs) = &resp.request_headers {
+            merged.request_headers = Some(req_hdrs.clone());
+        }
+        if let Some(resp_hdrs) = &resp.response_headers {
+            merged.response_headers = Some(resp_hdrs.clone());
+        }
+    }
+    merged
 }

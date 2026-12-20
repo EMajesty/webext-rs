@@ -7,6 +7,7 @@ description = "Engine-agnostic WebExtension runtime, JSON/Value RPC dispatcher, 
 
 [dependencies]
 async-trait.workspace = true
+futures-channel.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true

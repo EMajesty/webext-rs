@@ -65,9 +65,17 @@ pub trait RuntimeHost: Send + Sync {
 }
 
 /// Optional asset loader allowing the runtime to read packaged files from an extension
-/// (e.g. `_locales/en/messages.json`, static DNR ruleset JSON files, content scripts).
+/// (e.g. `_locales/en/messages.json`, static DNR ruleset JSON files, content scripts, icons).
 #[async_trait]
 pub trait ExtensionAssetLoader: Send + Sync {
     /// Reads a UTF-8 text asset relative to the extension package root.
     async fn read_text(&self, extension_id: &ExtensionId, rel_path: &str) -> WebExtResult<String>;
+
+    /// Reads raw binary asset bytes relative to the extension package root.
+    /// Defaults to delegating to [`Self::read_text`].
+    async fn read_bytes(&self, extension_id: &ExtensionId, rel_path: &str) -> WebExtResult<Vec<u8>> {
+        self.read_text(extension_id, rel_path)
+            .await
+            .map(String::into_bytes)
+    }
 }

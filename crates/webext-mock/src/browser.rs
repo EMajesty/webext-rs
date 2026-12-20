@@ -13,23 +13,29 @@ use webext_core::api::bookmarks::{
     BookmarkNodeType, BookmarkSearchQuery, BookmarkTreeNode, CreateBookmarkDetails,
     MoveBookmarkDestination, UpdateBookmarkDetails,
 };
+use webext_core::api::commands::CommandInfo;
 use webext_core::api::cookies::{
     Cookie, CookieDetails, CookieFilter, SameSiteStatus, SetCookieDetails,
 };
+use webext_core::api::downloads::{DownloadItem, DownloadOptions, DownloadQuery, DownloadState};
 use webext_core::api::history::{
     AddHistoryUrlDetails, HistoryDeleteRange, HistoryItem, HistorySearchQuery, TransitionType,
     VisitItem,
 };
 use webext_core::api::menus::{CreateMenuProperties, UpdateMenuProperties};
+use webext_core::api::notifications::NotificationOptions;
+use webext_core::api::offscreen::CreateOffscreenDocumentParams;
 use webext_core::api::runtime::BrowserInfo;
 use webext_core::api::scripting::{
     ContentScriptFilter, CssInjection, InjectionResult, RegisteredContentScript, ScriptInjection,
 };
+use webext_core::api::side_panel::{OpenSidePanelOptions, SidePanelBehavior, SidePanelOptions};
 use webext_core::api::storage::{StorageAreaName, StorageChange, StorageKeys};
 use webext_core::api::tabs::{
     CreateTabProperties, MutedInfo, ReloadTabProperties, Tab, TabQueryInfo, TabStatus,
     TabUrlQuery, UpdateTabProperties,
 };
+use webext_core::api::web_navigation::FrameDetails;
 use webext_core::api::web_request::WebRequestListenerSpec;
 use webext_core::api::windows::{
     CreateWindowData, UpdateWindowInfo, Window, WindowGetInfo, WindowState, WindowType,
@@ -40,9 +46,10 @@ use webext_core::{
     PermissionSet, TabId, WebExtError, WebExtResult, WindowId,
 };
 use webext_host::{
-    ActionHost, AlarmsHost, BookmarksHost, BrowserHost, CookiesHost, EventSink,
-    ExtensionAssetLoader, HistoryHost, MenusHost, PermissionsHost, RuntimeHost, ScriptingHost,
-    StorageHost, TabsHost, WebRequestHost, WindowsHost,
+    ActionHost, AlarmsHost, BookmarksHost, BrowserHost, CommandsHost, CookiesHost, DownloadsHost,
+    EventSink, ExtensionAssetLoader, HistoryHost, MenusHost, NotificationsHost, OffscreenHost,
+    PermissionsHost, RuntimeHost, ScriptingHost, SidePanelHost, StorageHost, TabsHost,
+    WebNavigationHost, WebRequestHost, WindowsHost,
 };
 
 #[derive(Debug, Default, Clone)]
@@ -78,6 +85,8 @@ pub struct MockBrowser {
     next_menu_id: AtomicI64,
     next_bookmark_id: AtomicU64,
     next_history_id: AtomicU64,
+    next_notification_id: AtomicU64,
+    next_download_id: AtomicI64,
     auto_approve_permissions: AtomicBool,
 
     // Recorded outputs for assertions
@@ -85,11 +94,13 @@ pub struct MockBrowser {
     pub opened_options_pages: RwLock<Vec<(ExtensionId, String, bool)>>,
     pub executed_scripts: RwLock<Vec<ExecutedScriptRecord>>,
     pub injected_css: RwLock<Vec<InjectedCssRecord>>,
+    pub opened_side_panels: RwLock<Vec<(ExtensionId, OpenSidePanelOptions)>>,
 
     // In-memory browser state
     assets: RwLock<HashMap<(ExtensionId, String), String>>,
     windows: RwLock<HashMap<WindowId, Window>>,
     tabs: RwLock<HashMap<TabId, Tab>>,
+    frames: RwLock<HashMap<TabId, Vec<FrameDetails>>>,
     storage: RwLock<HashMap<(ExtensionId, StorageAreaName), HashMap<String, Value>>>,
     actions: RwLock<HashMap<(ExtensionId, Option<TabId>), ActionState>>,
     menus: RwLock<HashMap<(ExtensionId, MenuItemId), CreateMenuProperties>>,
@@ -99,6 +110,12 @@ pub struct MockBrowser {
     web_request_listeners: RwLock<HashMap<(ExtensionId, String), WebRequestListenerSpec>>,
     cookies: RwLock<Vec<Cookie>>,
     alarms: RwLock<HashMap<(ExtensionId, String), Alarm>>,
+    commands: RwLock<HashMap<ExtensionId, Vec<CommandInfo>>>,
+    notifications: RwLock<HashMap<(ExtensionId, String), NotificationOptions>>,
+    downloads: RwLock<HashMap<i64, DownloadItem>>,
+    side_panel_options: RwLock<HashMap<(ExtensionId, Option<TabId>), SidePanelOptions>>,
+    side_panel_behaviors: RwLock<HashMap<ExtensionId, SidePanelBehavior>>,
+    offscreen_docs: RwLock<HashMap<ExtensionId, CreateOffscreenDocumentParams>>,
 }
 
 impl Default for MockBrowser {
@@ -165,14 +182,18 @@ impl MockBrowser {
             next_menu_id: AtomicI64::new(1),
             next_bookmark_id: AtomicU64::new(2),
             next_history_id: AtomicU64::new(1),
+            next_notification_id: AtomicU64::new(1),
+            next_download_id: AtomicI64::new(1),
             auto_approve_permissions: AtomicBool::new(true),
             dispatched_events: RwLock::new(Vec::new()),
             opened_options_pages: RwLock::new(Vec::new()),
             executed_scripts: RwLock::new(Vec::new()),
             injected_css: RwLock::new(Vec::new()),
+            opened_side_panels: RwLock::new(Vec::new()),
             assets: RwLock::new(HashMap::new()),
             windows: RwLock::new(windows),
             tabs: RwLock::new(HashMap::new()),
+            frames: RwLock::new(HashMap::new()),
             storage: RwLock::new(HashMap::new()),
             actions: RwLock::new(HashMap::new()),
             menus: RwLock::new(HashMap::new()),
@@ -182,7 +203,21 @@ impl MockBrowser {
             web_request_listeners: RwLock::new(HashMap::new()),
             cookies: RwLock::new(Vec::new()),
             alarms: RwLock::new(HashMap::new()),
+            commands: RwLock::new(HashMap::new()),
+            notifications: RwLock::new(HashMap::new()),
+            downloads: RwLock::new(HashMap::new()),
+            side_panel_options: RwLock::new(HashMap::new()),
+            side_panel_behaviors: RwLock::new(HashMap::new()),
+            offscreen_docs: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub fn set_tab_frames(&self, tab_id: TabId, frames: Vec<FrameDetails>) {
+        self.frames.write().unwrap().insert(tab_id, frames);
+    }
+
+    pub fn set_commands(&self, ext_id: impl Into<ExtensionId>, cmds: Vec<CommandInfo>) {
+        self.commands.write().unwrap().insert(ext_id.into(), cmds);
     }
 
     pub fn set_ui_locale(&self, locale: impl Into<String>) {
@@ -322,6 +357,30 @@ impl BrowserHost for MockBrowser {
     }
 
     fn permissions(&self) -> Option<&dyn PermissionsHost> {
+        Some(self)
+    }
+
+    fn web_navigation(&self) -> Option<&dyn WebNavigationHost> {
+        Some(self)
+    }
+
+    fn commands(&self) -> Option<&dyn CommandsHost> {
+        Some(self)
+    }
+
+    fn notifications(&self) -> Option<&dyn NotificationsHost> {
+        Some(self)
+    }
+
+    fn downloads(&self) -> Option<&dyn DownloadsHost> {
+        Some(self)
+    }
+
+    fn side_panel(&self) -> Option<&dyn SidePanelHost> {
+        Some(self)
+    }
+
+    fn offscreen(&self) -> Option<&dyn OffscreenHost> {
         Some(self)
     }
 }
@@ -1669,5 +1728,306 @@ impl PermissionsHost for MockBrowser {
         _requested: &PermissionSet,
     ) -> WebExtResult<bool> {
         Ok(self.auto_approve_permissions.load(Ordering::Relaxed))
+    }
+}
+
+#[async_trait]
+impl WebNavigationHost for MockBrowser {
+    async fn get_frame(&self, tab_id: TabId, frame_id: FrameId) -> WebExtResult<Option<FrameDetails>> {
+        let all = self.get_all_frames(tab_id).await?;
+        Ok(all.into_iter().find(|f| f.frame_id == frame_id))
+    }
+
+    async fn get_all_frames(&self, tab_id: TabId) -> WebExtResult<Vec<FrameDetails>> {
+        if let Some(frames) = self.frames.read().unwrap().get(&tab_id) {
+            return Ok(frames.clone());
+        }
+        let tab = TabsHost::get(self, tab_id).await?;
+        Ok(vec![FrameDetails {
+            frame_id: FrameId::TOP_LEVEL,
+            parent_frame_id: FrameId(-1),
+            url: tab.url.unwrap_or_else(|| "about:blank".into()),
+            error_occurred: false,
+            document_id: Some(format!("doc-{}", tab_id.0)),
+        }])
+    }
+}
+
+#[async_trait]
+impl CommandsHost for MockBrowser {
+    async fn get_all(&self, extension_id: &ExtensionId) -> WebExtResult<Vec<CommandInfo>> {
+        Ok(self
+            .commands
+            .read()
+            .unwrap()
+            .get(extension_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+}
+
+#[async_trait]
+impl NotificationsHost for MockBrowser {
+    async fn create(
+        &self,
+        extension_id: &ExtensionId,
+        notification_id: Option<String>,
+        options: NotificationOptions,
+    ) -> WebExtResult<String> {
+        let id = notification_id.unwrap_or_else(|| {
+            format!(
+                "notif-{}",
+                self.next_notification_id.fetch_add(1, Ordering::Relaxed)
+            )
+        });
+        self.notifications
+            .write()
+            .unwrap()
+            .insert((extension_id.clone(), id.clone()), options);
+        Ok(id)
+    }
+
+    async fn update(
+        &self,
+        extension_id: &ExtensionId,
+        notification_id: &str,
+        options: NotificationOptions,
+    ) -> WebExtResult<bool> {
+        let mut map = self.notifications.write().unwrap();
+        let key = (extension_id.clone(), notification_id.to_owned());
+        if map.contains_key(&key) {
+            map.insert(key, options);
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    async fn clear(
+        &self,
+        extension_id: &ExtensionId,
+        notification_id: &str,
+    ) -> WebExtResult<bool> {
+        Ok(self
+            .notifications
+            .write()
+            .unwrap()
+            .remove(&(extension_id.clone(), notification_id.to_owned()))
+            .is_some())
+    }
+
+    async fn get_all(&self, extension_id: &ExtensionId) -> WebExtResult<Vec<String>> {
+        let mut ids: Vec<String> = self
+            .notifications
+            .read()
+            .unwrap()
+            .keys()
+            .filter(|(ext, _)| ext == extension_id)
+            .map(|(_, id)| id.clone())
+            .collect();
+        ids.sort();
+        Ok(ids)
+    }
+}
+
+#[async_trait]
+impl DownloadsHost for MockBrowser {
+    async fn download(&self, options: DownloadOptions) -> WebExtResult<i64> {
+        let id = self.next_download_id.fetch_add(1, Ordering::Relaxed);
+        let filename = options.filename.unwrap_or_else(|| {
+            options
+                .url
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("download.bin")
+                .to_owned()
+        });
+        let item = DownloadItem {
+            id,
+            url: options.url.clone(),
+            final_url: Some(options.url),
+            filename,
+            mime: Some("application/octet-stream".into()),
+            start_time: self.now_ms().to_string(),
+            end_time: None,
+            state: DownloadState::InProgress,
+            paused: false,
+            bytes_received: 0,
+            total_bytes: 1024,
+            incognito: options.incognito,
+            error: None,
+        };
+        self.downloads.write().unwrap().insert(id, item);
+        Ok(id)
+    }
+
+    async fn search(&self, query: DownloadQuery) -> WebExtResult<Vec<DownloadItem>> {
+        let map = self.downloads.read().unwrap();
+        let mut out: Vec<DownloadItem> = map
+            .values()
+            .filter(|d| {
+                query.id.is_none_or(|id| d.id == id)
+                    && query.url.as_deref().is_none_or(|u| d.url == u)
+                    && query.filename.as_deref().is_none_or(|f| d.filename == f)
+                    && query.state.is_none_or(|s| d.state == s)
+                    && query.paused.is_none_or(|p| d.paused == p)
+            })
+            .cloned()
+            .collect();
+        out.sort_by_key(|d| d.id);
+        if let Some(lim) = query.limit {
+            out.truncate(lim);
+        }
+        Ok(out)
+    }
+
+    async fn pause(&self, download_id: i64) -> WebExtResult<()> {
+        let mut map = self.downloads.write().unwrap();
+        let item = map
+            .get_mut(&download_id)
+            .ok_or_else(|| WebExtError::NotFound(format!("download {download_id}")))?;
+        item.paused = true;
+        Ok(())
+    }
+
+    async fn resume(&self, download_id: i64) -> WebExtResult<()> {
+        let mut map = self.downloads.write().unwrap();
+        let item = map
+            .get_mut(&download_id)
+            .ok_or_else(|| WebExtError::NotFound(format!("download {download_id}")))?;
+        item.paused = false;
+        Ok(())
+    }
+
+    async fn cancel(&self, download_id: i64) -> WebExtResult<()> {
+        let mut map = self.downloads.write().unwrap();
+        let item = map
+            .get_mut(&download_id)
+            .ok_or_else(|| WebExtError::NotFound(format!("download {download_id}")))?;
+        item.state = DownloadState::Interrupted;
+        item.error = Some("USER_CANCELED".into());
+        Ok(())
+    }
+
+    async fn erase(&self, query: DownloadQuery) -> WebExtResult<Vec<i64>> {
+        let matching = DownloadsHost::search(self, query).await?;
+        let ids: Vec<i64> = matching.into_iter().map(|d| d.id).collect();
+        let mut map = self.downloads.write().unwrap();
+        for id in &ids {
+            map.remove(id);
+        }
+        Ok(ids)
+    }
+
+    async fn open(&self, download_id: i64) -> WebExtResult<()> {
+        if !self.downloads.read().unwrap().contains_key(&download_id) {
+            return Err(WebExtError::NotFound(format!("download {download_id}")));
+        }
+        Ok(())
+    }
+
+    async fn show(&self, download_id: i64) -> WebExtResult<()> {
+        if !self.downloads.read().unwrap().contains_key(&download_id) {
+            return Err(WebExtError::NotFound(format!("download {download_id}")));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl SidePanelHost for MockBrowser {
+    async fn set_options(
+        &self,
+        extension_id: &ExtensionId,
+        options: SidePanelOptions,
+    ) -> WebExtResult<()> {
+        self.side_panel_options
+            .write()
+            .unwrap()
+            .insert((extension_id.clone(), options.tab_id), options);
+        Ok(())
+    }
+
+    async fn get_options(
+        &self,
+        extension_id: &ExtensionId,
+        tab_id: Option<TabId>,
+    ) -> WebExtResult<SidePanelOptions> {
+        let map = self.side_panel_options.read().unwrap();
+        Ok(map
+            .get(&(extension_id.clone(), tab_id))
+            .or_else(|| map.get(&(extension_id.clone(), None)))
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn set_panel_behavior(
+        &self,
+        extension_id: &ExtensionId,
+        behavior: SidePanelBehavior,
+    ) -> WebExtResult<()> {
+        self.side_panel_behaviors
+            .write()
+            .unwrap()
+            .insert(extension_id.clone(), behavior);
+        Ok(())
+    }
+
+    async fn get_panel_behavior(
+        &self,
+        extension_id: &ExtensionId,
+    ) -> WebExtResult<SidePanelBehavior> {
+        Ok(self
+            .side_panel_behaviors
+            .read()
+            .unwrap()
+            .get(extension_id)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    async fn open(
+        &self,
+        extension_id: &ExtensionId,
+        options: OpenSidePanelOptions,
+    ) -> WebExtResult<()> {
+        self.opened_side_panels
+            .write()
+            .unwrap()
+            .push((extension_id.clone(), options));
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl OffscreenHost for MockBrowser {
+    async fn create_document(
+        &self,
+        extension_id: &ExtensionId,
+        params: CreateOffscreenDocumentParams,
+    ) -> WebExtResult<()> {
+        let mut map = self.offscreen_docs.write().unwrap();
+        if map.contains_key(extension_id) {
+            return Err(WebExtError::invalid_args(
+                "offscreen.createDocument",
+                "only a single offscreen document may be open per extension",
+            ));
+        }
+        map.insert(extension_id.clone(), params);
+        Ok(())
+    }
+
+    async fn close_document(&self, extension_id: &ExtensionId) -> WebExtResult<()> {
+        self.offscreen_docs
+            .write()
+            .unwrap()
+            .remove(extension_id)
+            .ok_or_else(|| WebExtError::NotFound("no open offscreen document".into()))?;
+        Ok(())
+    }
+
+    async fn has_document(&self, extension_id: &ExtensionId) -> WebExtResult<bool> {
+        Ok(self.offscreen_docs.read().unwrap().contains_key(extension_id))
     }
 }

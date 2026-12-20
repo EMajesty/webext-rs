@@ -165,6 +165,45 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
       if (set) for (const fn of set) fn(port);
       return;
     }}
+    if ((pkt.event === "runtime.onMessage" || pkt.event === "runtime.onMessageExternal") && args.length >= 2) {{
+      const set = eventListeners.get(pkt.event);
+      const meta = args[2] && typeof args[2] === "object" ? args[2] : null;
+      const messageId = meta && typeof meta.messageId === "number" ? meta.messageId : null;
+      let responded = false;
+      const sendResponse = (response) => {{
+        if (responded || messageId === null) return;
+        responded = true;
+        invoke("runtime.messageResponse", {{ messageId, response: response === undefined ? null : response }});
+      }};
+      let keptOpen = false;
+      if (set) {{
+        for (const fn of set) {{
+          try {{
+            const ret = fn(args[0], args[1], sendResponse);
+            if (ret === true) {{
+              keptOpen = true;
+            }} else if (ret && typeof ret.then === "function") {{
+              keptOpen = true;
+              ret.then(
+                (val) => sendResponse(val),
+                (err) => {{
+                  if (!responded && messageId !== null) {{
+                    responded = true;
+                    invoke("runtime.messageResponse", {{ messageId, error: String(err && err.message ? err.message : err) }});
+                  }}
+                }}
+              );
+            }}
+          }} catch (e) {{
+            if (typeof console !== "undefined" && console.error) console.error(e);
+          }}
+        }}
+      }}
+      if (!keptOpen && !responded && messageId !== null) {{
+        sendResponse(null);
+      }}
+      return;
+    }}
     const set = eventListeners.get(pkt.event);
     if (!set) return;
     for (const fn of set) {{
@@ -229,8 +268,8 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
       reload() {{ return invoke("runtime.reload", null); }},
       sendMessage(extOrMsg, maybeMsg) {{
         const args = arguments.length >= 2 && typeof extOrMsg === "string"
-          ? {{ extensionId: extOrMsg, message: maybeMsg }}
-          : {{ message: extOrMsg }};
+          ? {{ extensionId: extOrMsg, message: maybeMsg, expectResponse: true }}
+          : {{ message: extOrMsg, expectResponse: true }};
         return invoke("runtime.sendMessage", args);
       }},
       sendNativeMessage(application, message) {{
@@ -279,7 +318,7 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
       remove(tabIds) {{ return invoke("tabs.remove", Array.isArray(tabIds) ? tabIds : [tabIds]); }},
       reload(tabId, props) {{ return invoke("tabs.reload", {{ tabId, reloadProperties: props || {{}} }}); }},
       duplicate(tabId) {{ return invoke("tabs.duplicate", tabId); }},
-      sendMessage(tabId, message, options) {{ return invoke("tabs.sendMessage", {{ tabId, message, options: options || {{}} }}); }},
+      sendMessage(tabId, message, options) {{ return invoke("tabs.sendMessage", {{ tabId, message, options: options || {{}}, expectResponse: true }}); }},
       connect(tabId, connectInfo) {{ return invoke("tabs.connect", {{ tabId, connectInfo: connectInfo || {{}} }}).then(wrapPort); }},
       executeScript(tabId, details) {{ return invoke("tabs.executeScript", {{ tabId, details }}); }},
       insertCSS(tabId, details) {{ return invoke("tabs.insertCSS", {{ tabId, details }}); }},
@@ -370,6 +409,67 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
       clear(name) {{ return invoke("alarms.clear", name || ""); }},
       clearAll() {{ return invoke("alarms.clearAll", null); }},
       onAlarm: makeEvent("alarms.onAlarm")
+    }},
+    webNavigation: {{
+      getFrame(details) {{ return invoke("webNavigation.getFrame", details); }},
+      getAllFrames(details) {{ return invoke("webNavigation.getAllFrames", details); }},
+      onBeforeNavigate: makeEvent("webNavigation.onBeforeNavigate"),
+      onCommitted: makeEvent("webNavigation.onCommitted"),
+      onDOMContentLoaded: makeEvent("webNavigation.onDOMContentLoaded"),
+      onCompleted: makeEvent("webNavigation.onCompleted"),
+      onErrorOccurred: makeEvent("webNavigation.onErrorOccurred"),
+      onHistoryStateUpdated: makeEvent("webNavigation.onHistoryStateUpdated"),
+      onReferenceFragmentUpdated: makeEvent("webNavigation.onReferenceFragmentUpdated")
+    }},
+    commands: {{
+      getAll() {{ return invoke("commands.getAll", null); }},
+      onCommand: makeEvent("commands.onCommand")
+    }},
+    notifications: {{
+      create(idOrOpts, maybeOpts) {{
+        const args = typeof idOrOpts === "string"
+          ? {{ notificationId: idOrOpts, options: maybeOpts }}
+          : {{ options: idOrOpts }};
+        return invoke("notifications.create", args);
+      }},
+      update(notificationId, options) {{ return invoke("notifications.update", {{ notificationId, options }}); }},
+      clear(notificationId) {{ return invoke("notifications.clear", notificationId); }},
+      getAll() {{ return invoke("notifications.getAll", null); }},
+      onClicked: makeEvent("notifications.onClicked"),
+      onClosed: makeEvent("notifications.onClosed"),
+      onButtonClicked: makeEvent("notifications.onButtonClicked")
+    }},
+    downloads: {{
+      download(options) {{ return invoke("downloads.download", options); }},
+      search(query) {{ return invoke("downloads.search", query || {{}}); }},
+      pause(id) {{ return invoke("downloads.pause", id); }},
+      resume(id) {{ return invoke("downloads.resume", id); }},
+      cancel(id) {{ return invoke("downloads.cancel", id); }},
+      erase(query) {{ return invoke("downloads.erase", query || {{}}); }},
+      open(id) {{ return invoke("downloads.open", id); }},
+      show(id) {{ return invoke("downloads.show", id); }},
+      onCreated: makeEvent("downloads.onCreated"),
+      onChanged: makeEvent("downloads.onChanged")
+    }},
+    sidePanel: {{
+      setOptions(options) {{ return invoke("sidePanel.setOptions", options); }},
+      getOptions(options) {{ return invoke("sidePanel.getOptions", options || {{}}); }},
+      setPanelBehavior(behavior) {{ return invoke("sidePanel.setPanelBehavior", behavior); }},
+      getPanelBehavior() {{ return invoke("sidePanel.getPanelBehavior", null); }},
+      open(options) {{ return invoke("sidePanel.open", options); }}
+    }},
+    offscreen: {{
+      createDocument(params) {{ return invoke("offscreen.createDocument", params); }},
+      closeDocument() {{ return invoke("offscreen.closeDocument", null); }},
+      hasDocument() {{ return invoke("offscreen.hasDocument", null); }}
+    }},
+    management: {{
+      getSelf() {{ return invoke("management.getSelf", null); }},
+      get(id) {{ return invoke("management.get", id); }},
+      getAll() {{ return invoke("management.getAll", null); }},
+      setEnabled(id, enabled) {{ return invoke("management.setEnabled", {{ id, enabled }}); }},
+      uninstallSelf() {{ return invoke("management.uninstallSelf", null); }},
+      getPermissionWarningsByManifest(manifestStr) {{ return invoke("management.getPermissionWarningsByManifest", manifestStr); }}
     }}
   }};
 

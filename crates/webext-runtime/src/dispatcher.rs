@@ -69,6 +69,25 @@ impl<'a, H: BrowserHost> RpcDispatcher<'a, H> {
             }
             "cookies" => handlers::content_net::dispatch_cookies(self, &ext, rest, req.args).await,
             "alarms" => handlers::content_net::dispatch_alarms(self, &ext, rest, req.args).await,
+            "webNavigation" => {
+                handlers::extended::dispatch_web_navigation(self, &ext, rest, req.args).await
+            }
+            "commands" => handlers::extended::dispatch_commands(self, &ext, rest, req.args).await,
+            "notifications" => {
+                handlers::extended::dispatch_notifications(self, &ext, rest, req.args).await
+            }
+            "downloads" => {
+                handlers::extended::dispatch_downloads(self, &ext, rest, req.args).await
+            }
+            "sidePanel" => {
+                handlers::extended::dispatch_side_panel(self, &ext, rest, req.args).await
+            }
+            "offscreen" => {
+                handlers::extended::dispatch_offscreen(self, &ext, rest, req.args).await
+            }
+            "management" => {
+                handlers::extended::dispatch_management(self, &ext, rest, req.args).await
+            }
             _ => Err(WebExtError::UnsupportedMethod { method: req.method }),
         }
     }
@@ -151,6 +170,7 @@ fn is_allowed_in_content_script(method: &str) -> bool {
         "runtime.getManifest"
             | "runtime.getURL"
             | "runtime.sendMessage"
+            | "runtime.messageResponse"
             | "runtime.connect"
             | "runtime.portPostMessage"
             | "runtime.portDisconnect"

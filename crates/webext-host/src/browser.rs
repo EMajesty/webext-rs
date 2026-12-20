@@ -1,15 +1,21 @@
 use crate::action::ActionHost;
 use crate::alarms::AlarmsHost;
 use crate::bookmarks::BookmarksHost;
+use crate::commands::CommandsHost;
 use crate::cookies::CookiesHost;
+use crate::downloads::DownloadsHost;
 use crate::events::EventSink;
 use crate::history::HistoryHost;
 use crate::menus::MenusHost;
+use crate::notifications::NotificationsHost;
+use crate::offscreen::OffscreenHost;
 use crate::permissions::PermissionsHost;
 use crate::runtime::{ExtensionAssetLoader, RuntimeHost};
 use crate::scripting::ScriptingHost;
+use crate::side_panel::SidePanelHost;
 use crate::storage::StorageHost;
 use crate::tabs::TabsHost;
+use crate::web_navigation::WebNavigationHost;
 use crate::web_request::WebRequestHost;
 use crate::windows::WindowsHost;
 
@@ -88,6 +94,36 @@ pub trait BrowserHost: Send + Sync {
 
     /// User consent / prompt interface for `permissions.request`.
     fn permissions(&self) -> Option<&dyn PermissionsHost> {
+        None
+    }
+
+    /// `webNavigation.*` frame inspection subsystem.
+    fn web_navigation(&self) -> Option<&dyn WebNavigationHost> {
+        None
+    }
+
+    /// `commands.*` keyboard shortcut subsystem.
+    fn commands(&self) -> Option<&dyn CommandsHost> {
+        None
+    }
+
+    /// `notifications.*` system notification subsystem.
+    fn notifications(&self) -> Option<&dyn NotificationsHost> {
+        None
+    }
+
+    /// `downloads.*` download manager subsystem.
+    fn downloads(&self) -> Option<&dyn DownloadsHost> {
+        None
+    }
+
+    /// `sidePanel.*` MV3 side panel subsystem.
+    fn side_panel(&self) -> Option<&dyn SidePanelHost> {
+        None
+    }
+
+    /// `offscreen.*` MV3 offscreen document subsystem.
+    fn offscreen(&self) -> Option<&dyn OffscreenHost> {
         None
     }
 }

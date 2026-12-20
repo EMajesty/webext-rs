@@ -14,6 +14,24 @@ impl ExtensionId {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Derives a Chrome-compatible 32-character (`a`..`p`) extension ID from arbitrary
+    /// seed bytes (such as a DER-encoded public key or package hash) using SHA-256.
+    pub fn from_public_key_bytes(key_bytes: &[u8]) -> Self {
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::digest(key_bytes);
+        Self::from_crx_id_bytes(&hash[..16])
+    }
+
+    /// Converts 16 raw CRX ID bytes into the standard 32-character `a`..`p` Chrome extension ID.
+    pub fn from_crx_id_bytes(bytes: &[u8]) -> Self {
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for &b in bytes.iter().take(16) {
+            out.push((b'a' + (b >> 4)) as char);
+            out.push((b'a' + (b & 0x0f)) as char);
+        }
+        Self(out)
+    }
 }
 
 impl fmt::Display for ExtensionId {

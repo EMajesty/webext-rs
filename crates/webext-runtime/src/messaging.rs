@@ -1,3 +1,4 @@
+use futures_channel::oneshot;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,16 +15,46 @@ pub struct ActivePort {
     pub target_tab: Option<TabId>,
 }
 
-/// Manages long-lived `Port` connections across extension contexts and tabs.
+/// Manages long-lived `Port` connections and async request-response message correlation
+/// (`runtime.sendMessage` / `tabs.sendMessage` <-> `sendResponse`).
 #[derive(Debug, Default)]
 pub struct MessagingHub {
     next_port_seq: AtomicU64,
+    next_msg_seq: AtomicU64,
     ports: HashMap<PortId, ActivePort>,
+    pending_replies: HashMap<u64, oneshot::Sender<Result<Value, String>>>,
 }
 
 impl MessagingHub {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Registers a pending async message awaiting a receiver's `runtime.messageResponse`.
+    pub fn register_pending_message(&mut self) -> (u64, oneshot::Receiver<Result<Value, String>>) {
+        let msg_id = self.next_msg_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let (tx, rx) = oneshot::channel();
+        self.pending_replies.insert(msg_id, tx);
+        (msg_id, rx)
+    }
+
+    /// Completes a pending `runtime.sendMessage` / `tabs.sendMessage` call with a reply or error.
+    pub fn resolve_pending_message(
+        &mut self,
+        message_id: u64,
+        result: Result<Value, String>,
+    ) -> bool {
+        if let Some(tx) = self.pending_replies.remove(&message_id) {
+            let _ = tx.send(result);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Cancels a pending message (e.g. if dispatch failed before reaching a listener).
+    pub fn cancel_pending_message(&mut self, message_id: u64) {
+        self.pending_replies.remove(&message_id);
     }
 
     pub fn open_port(

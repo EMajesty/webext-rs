@@ -129,23 +129,47 @@ pub async fn dispatch_tabs<H: BrowserHost>(
             struct TabSendArgs {
                 tab_id: TabId,
                 message: Value,
+                #[serde(default)]
+                expect_response: bool,
             }
             let parsed: TabSendArgs = RpcDispatcher::<H>::parse_args("tabs.sendMessage", args)?;
             // Verify tab exists
             let _ = tabs.get(parsed.tab_id).await?;
             let sender = d.build_sender(caller).await;
-            d.manager
-                .emit_to_extension(
-                    &ext.id,
-                    "runtime.onMessage",
-                    vec![
-                        parsed.message,
-                        json!(sender),
-                        json!({ "targetTabId": parsed.tab_id }),
-                    ],
-                )
-                .await?;
-            Ok(json!({ "delivered": true }))
+            if parsed.expect_response {
+                let (msg_id, rx) = d.manager.messaging.write().unwrap().register_pending_message();
+                let meta = json!({ "targetTabId": parsed.tab_id, "messageId": msg_id });
+                if let Err(e) = d
+                    .manager
+                    .emit_to_extension(&ext.id, "runtime.onMessage", vec![parsed.message, json!(sender), meta])
+                    .await
+                {
+                    d.manager
+                        .messaging
+                        .write()
+                        .unwrap()
+                        .cancel_pending_message(msg_id);
+                    return Err(e);
+                }
+                match rx.await {
+                    Ok(Ok(reply)) => Ok(reply),
+                    Ok(Err(err_msg)) => Err(WebExtError::HostError(err_msg)),
+                    Err(_) => Ok(Value::Null),
+                }
+            } else {
+                d.manager
+                    .emit_to_extension(
+                        &ext.id,
+                        "runtime.onMessage",
+                        vec![
+                            parsed.message,
+                            json!(sender),
+                            json!({ "targetTabId": parsed.tab_id }),
+                        ],
+                    )
+                    .await?;
+                Ok(json!({ "delivered": true }))
+            }
         }
         "connect" => {
             #[derive(Deserialize)]
