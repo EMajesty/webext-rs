@@ -710,3 +710,136 @@ fn runtime_snapshot_persistence_and_restore() {
     // Verify HashMap import used cleanly if needed
     let _empty: HashMap<String, String> = HashMap::new();
 }
+
+#[test]
+fn tabs_discard_move_capture_and_declarative_reconcile() {
+    let browser = Arc::new(MockBrowser::new());
+    let mgr = ExtensionManager::new(browser.clone());
+
+    let dir = std::env::temp_dir().join(format!(
+        "webext-reconcile-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("manifest.json"),
+        r#"{
+            "manifest_version": 3,
+            "name": "Navi Helper",
+            "version": "1.0.0",
+            "browser_specific_settings": { "gecko": { "id": "navi-helper@test" } },
+            "permissions": ["tabs"],
+            "host_permissions": ["<all_urls>"]
+        }"#,
+    )
+    .unwrap();
+
+    let pkg1 = ExtensionPackage::from_dir(&dir).unwrap();
+    let ext_id = block_on(mgr.install_or_update_package(pkg1, false)).unwrap();
+    assert_eq!(ext_id.as_str(), "navi-helper@test");
+    assert_eq!(mgr.get_extension(&ext_id).unwrap().manifest.version, "1.0.0");
+
+    // Reconcile update from same ID without failing AlreadyInstalled
+    std::fs::write(
+        dir.join("manifest.json"),
+        r#"{
+            "manifest_version": 3,
+            "name": "Navi Helper",
+            "version": "1.1.0",
+            "browser_specific_settings": { "gecko": { "id": "navi-helper@test" } },
+            "permissions": ["tabs"],
+            "host_permissions": ["<all_urls>"]
+        }"#,
+    )
+    .unwrap();
+    let pkg2 = ExtensionPackage::from_dir(&dir).unwrap();
+    let ext_id2 = block_on(mgr.install_or_update_package(pkg2, false)).unwrap();
+    assert_eq!(ext_id2, ext_id);
+    assert_eq!(mgr.get_extension(&ext_id).unwrap().manifest.version, "1.1.0");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let bg = CallerContext::background(ext_id);
+    let t1 = rpc(&mgr, &bg, "tabs.create", json!({ "url": "https://a.test/", "active": false }))
+        .result
+        .unwrap();
+    let t2 = rpc(&mgr, &bg, "tabs.create", json!({ "url": "https://b.test/", "active": true }))
+        .result
+        .unwrap();
+    let t1_id = t1["id"].as_i64().unwrap();
+    let t2_id = t2["id"].as_i64().unwrap();
+
+    // Discard inactive tab and query by discarded: true
+    let discarded = rpc(&mgr, &bg, "tabs.discard", json!(t1_id)).result.unwrap();
+    assert_eq!(discarded["discarded"], true);
+    assert_eq!(discarded["status"], "unloaded");
+
+    let unloaded = rpc(&mgr, &bg, "tabs.query", json!({ "discarded": true }))
+        .result
+        .unwrap();
+    assert_eq!(unloaded.as_array().unwrap().len(), 1);
+    assert_eq!(unloaded[0]["id"], t1_id);
+
+    // Move tab to index 0
+    let moved = rpc(
+        &mgr,
+        &bg,
+        "tabs.move",
+        json!({ "tabIds": t2_id, "moveProperties": { "index": 0 } }),
+    )
+    .result
+    .unwrap();
+    assert_eq!(moved["index"], 0);
+
+    // Capture visible tab
+    let shot = rpc(
+        &mgr,
+        &bg,
+        "tabs.captureVisibleTab",
+        json!({ "options": { "format": "png" } }),
+    )
+    .result
+    .unwrap();
+    assert!(shot.as_str().unwrap().starts_with("data:image/png;base64,"));
+
+    // MV2 tabs.insertCSS + tabs.removeCSS
+    let _ = rpc(
+        &mgr,
+        &bg,
+        "tabs.insertCSS",
+        json!({ "tabId": t2_id, "details": { "code": "body { background: #111; }" } }),
+    )
+    .result
+    .unwrap();
+    let _ = rpc(
+        &mgr,
+        &bg,
+        "tabs.removeCSS",
+        json!({ "tabId": t2_id, "details": { "code": "body { background: #111; }" } }),
+    )
+    .result
+    .unwrap();
+
+    // Tab activation + window lifecycle event delivery
+    let win_id = webext_core::WindowId(1);
+    block_on(mgr.notify_tab_activated(TabId(t2_id), win_id, Some(TabId(t1_id)))).unwrap();
+    block_on(mgr.notify_window_focus_changed(win_id)).unwrap();
+    block_on(mgr.notify_window_removed(win_id)).unwrap();
+    let events = browser.take_events();
+    assert!(events.iter().any(|e| e.event == "tabs.onActivated"));
+    assert!(events.iter().any(|e| e.event == "windows.onFocusChanged"));
+    assert!(events.iter().any(|e| e.event == "windows.onRemoved"));
+
+    // Thread-safe ExtensionNetworkBridge works across OS threads (Servo network thread pattern)
+    let bridge = webext_runtime::ExtensionNetworkBridge::new("webext");
+    bridge.sync_from(&mgr);
+    let bridge_thread = bridge.clone();
+    let handle = std::thread::spawn(move || {
+        let asset = bridge_thread
+            .resolve_url("webext://navi-helper@test/manifest.json", None)
+            .unwrap();
+        assert!(asset.mime_type.starts_with("application/json"));
+        assert!(std::str::from_utf8(&asset.bytes).unwrap().contains("Navi Helper"));
+    });
+    handle.join().unwrap();
+}

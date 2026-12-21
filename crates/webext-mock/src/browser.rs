@@ -32,8 +32,8 @@ use webext_core::api::scripting::{
 use webext_core::api::side_panel::{OpenSidePanelOptions, SidePanelBehavior, SidePanelOptions};
 use webext_core::api::storage::{StorageAreaName, StorageChange, StorageKeys};
 use webext_core::api::tabs::{
-    CreateTabProperties, MutedInfo, ReloadTabProperties, Tab, TabQueryInfo, TabStatus,
-    TabUrlQuery, UpdateTabProperties,
+    CaptureVisibleTabOptions, CreateTabProperties, MoveTabProperties, MutedInfo,
+    ReloadTabProperties, Tab, TabQueryInfo, TabStatus, TabUrlQuery, UpdateTabProperties,
 };
 use webext_core::api::web_navigation::FrameDetails;
 use webext_core::api::web_request::WebRequestListenerSpec;
@@ -477,6 +477,11 @@ impl TabsHost for MockBrowser {
                         return false;
                     }
                 }
+                if let Some(d) = query.discarded {
+                    if t.discarded != d {
+                        return false;
+                    }
+                }
                 if let Some(w) = query.window_id {
                     if t.window_id != w {
                         return false;
@@ -615,6 +620,56 @@ impl TabsHost for MockBrowser {
             },
         )
         .await
+    }
+
+    async fn discard(&self, tab_id: Option<TabId>) -> WebExtResult<Option<Tab>> {
+        let mut tabs = self.tabs.write().unwrap();
+        let target_id = match tab_id {
+            Some(id) => id,
+            None => match tabs.values().find(|t| !t.active && !t.discarded).map(|t| t.id) {
+                Some(id) => id,
+                None => return Ok(None),
+            },
+        };
+        let tab = tabs
+            .get_mut(&target_id)
+            .ok_or_else(|| WebExtError::NotFound(format!("tab {target_id}")))?;
+        tab.discarded = true;
+        tab.status = Some(TabStatus::Unloaded);
+        Ok(Some(tab.clone()))
+    }
+
+    async fn move_tabs(
+        &self,
+        tab_ids: Vec<TabId>,
+        props: MoveTabProperties,
+    ) -> WebExtResult<Vec<Tab>> {
+        let mut tabs = self.tabs.write().unwrap();
+        let mut moved = Vec::with_capacity(tab_ids.len());
+        let base_idx = props.index.max(0) as usize;
+        for (offset, id) in tab_ids.into_iter().enumerate() {
+            let tab = tabs
+                .get_mut(&id)
+                .ok_or_else(|| WebExtError::NotFound(format!("tab {id}")))?;
+            if let Some(win_id) = props.window_id {
+                tab.window_id = win_id;
+            }
+            tab.index = base_idx + offset;
+            moved.push(tab.clone());
+        }
+        Ok(moved)
+    }
+
+    async fn capture_visible_tab(
+        &self,
+        _window_id: Option<WindowId>,
+        options: CaptureVisibleTabOptions,
+    ) -> WebExtResult<String> {
+        let mime = match options.format.as_deref() {
+            Some("jpeg") => "image/jpeg",
+            _ => "image/png",
+        };
+        Ok(format!("data:{mime};base64,iVBORw0KGgo="))
     }
 }
 

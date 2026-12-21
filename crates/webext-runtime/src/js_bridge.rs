@@ -52,6 +52,14 @@ impl JsBridgeConfig {
 /// - **Trusted caller identity**: JS payloads only include `{ request_id, method, args }`.
 ///   The host binds the trusted `CallerContext` on the Rust side.
 pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
+    generate_js_bridge_shim_for_target(config, "globalThis")
+}
+
+/// Like [`generate_js_bridge_shim`], but installs `browser`, `chrome`, `__webext_resolve`, and
+/// `__webext_dispatch_event` onto a custom JS expression `target_expr` (e.g. a closure-local
+/// `__webextTarget` object for isolated content scripts so untrusted page scripts never see
+/// `window.browser` or host RPC tokens).
+pub fn generate_js_bridge_shim_for_target(config: &JsBridgeConfig, target_expr: &str) -> String {
     let ext_id_json =
         serde_json::to_string(config.extension_id.as_str()).unwrap_or_else(|_| "\"\"".to_owned());
     let scheme_json =
@@ -546,6 +554,14 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
       remove(tabIds) {{ return invoke("tabs.remove", Array.isArray(tabIds) ? tabIds : [tabIds]); }},
       reload(tabId, props) {{ return invoke("tabs.reload", {{ tabId, reloadProperties: props || {{}} }}); }},
       duplicate(tabId) {{ return invoke("tabs.duplicate", tabId); }},
+      discard(tabId) {{ return invoke("tabs.discard", tabId === undefined ? null : tabId); }},
+      move(tabIds, moveProperties) {{ return invoke("tabs.move", {{ tabIds, moveProperties }}); }},
+      captureVisibleTab(windowId, options) {{
+        const args = typeof windowId === "object" && windowId !== null
+          ? {{ windowId: null, options: windowId }}
+          : {{ windowId: windowId === undefined ? null : windowId, options: options || {{}} }};
+        return invoke("tabs.captureVisibleTab", args);
+      }},
       sendMessage(tabId, message, options) {{ return invoke("tabs.sendMessage", {{ tabId, message, options: options || {{}}, expectResponse: true }}); }},
       connect: markSync(function (tabId, connectInfo) {{
         const info = connectInfo || {{}};
@@ -563,6 +579,7 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
       }}),
       executeScript(tabId, details) {{ return invoke("tabs.executeScript", {{ tabId, details }}); }},
       insertCSS(tabId, details) {{ return invoke("tabs.insertCSS", {{ tabId, details }}); }},
+      removeCSS(tabId, details) {{ return invoke("tabs.removeCSS", {{ tabId, details }}); }},
       onCreated: makeEvent("tabs.onCreated"),
       onUpdated: makeEvent("tabs.onUpdated"),
       onRemoved: makeEvent("tabs.onRemoved"),
@@ -752,7 +769,7 @@ pub fn generate_js_bridge_shim(config: &JsBridgeConfig) -> String {
   if ({expose_chrome}) {{
     global.chrome = wrapChromeCallbackProxy(browserApi);
   }}
-}})(globalThis);
+}})({target_expr});
 "#
     )
 }

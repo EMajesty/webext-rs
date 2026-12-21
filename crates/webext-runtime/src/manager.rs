@@ -100,6 +100,36 @@ impl<H: BrowserHost> ExtensionManager<H> {
         self.install(pkg.manifest.clone(), opts).await
     }
 
+    /// Idempotently installs or updates an [`ExtensionPackage`] (ideal for declarative
+    /// Nix/policy provisioning where extensions are reconciled on startup or config reload).
+    ///
+    /// If an extension with the same ID is already installed, updates its manifest, locales,
+    /// static DNR rulesets, and package bundle while preserving granted optional permissions
+    /// and existing storage data.
+    pub async fn install_or_update_package(
+        &self,
+        package: ExtensionPackage,
+        temporary: bool,
+    ) -> WebExtResult<ExtensionId> {
+        let candidate_id = package
+            .derived_id
+            .clone()
+            .or_else(|| package.manifest.explicit_id.clone().map(ExtensionId::new));
+        if let Some(ext_id) = candidate_id {
+            if self.get_extension(&ext_id).is_some() {
+                let pkg = Arc::new(package);
+                let ui_locale = self.host.runtime().ui_locale();
+                let localized_manifest =
+                    pkg.manifest
+                        .localize(&pkg.locales, &ui_locale, ext_id.as_str());
+                self.update(&ext_id, localized_manifest).await?;
+                self.attach_package(&ext_id, pkg)?;
+                return Ok(ext_id);
+            }
+        }
+        self.install_package(package, temporary).await
+    }
+
     /// Installs a parsed [`NormalizedManifest`], optionally loading packaged locales & static DNR rulesets,
     /// and dispatches `runtime.onInstalled`.
     pub async fn install(
@@ -1118,6 +1148,93 @@ impl<H: BrowserHost> ExtensionManager<H> {
                 vec![json!(tab_id), remove_info.clone()],
             )
             .await?;
+        }
+        Ok(())
+    }
+
+    /// Notifies enabled extensions that the active tab changed in a window (`tabs.onActivated`).
+    pub async fn notify_tab_activated(
+        &self,
+        tab_id: TabId,
+        window_id: webext_core::WindowId,
+        previous_tab_id: Option<TabId>,
+    ) -> WebExtResult<()> {
+        let ids: Vec<ExtensionId> = self
+            .extensions
+            .read()
+            .unwrap()
+            .values()
+            .filter(|e| e.is_enabled())
+            .map(|e| e.id.clone())
+            .collect();
+        let active_info = json!({
+            "tabId": tab_id,
+            "windowId": window_id,
+            "previousTabId": previous_tab_id,
+        });
+        for id in ids {
+            self.emit_to_extension(&id, "tabs.onActivated", vec![active_info.clone()])
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Notifies enabled extensions that a browser window was created (`windows.onCreated`).
+    pub async fn notify_window_created(
+        &self,
+        window: &webext_core::api::windows::Window,
+    ) -> WebExtResult<()> {
+        let ids: Vec<ExtensionId> = self
+            .extensions
+            .read()
+            .unwrap()
+            .values()
+            .filter(|e| e.is_enabled())
+            .map(|e| e.id.clone())
+            .collect();
+        for id in ids {
+            self.emit_to_extension(&id, "windows.onCreated", vec![json!(window)])
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Notifies enabled extensions that a browser window was closed (`windows.onRemoved`).
+    pub async fn notify_window_removed(
+        &self,
+        window_id: webext_core::WindowId,
+    ) -> WebExtResult<()> {
+        let ids: Vec<ExtensionId> = self
+            .extensions
+            .read()
+            .unwrap()
+            .values()
+            .filter(|e| e.is_enabled())
+            .map(|e| e.id.clone())
+            .collect();
+        for id in ids {
+            self.emit_to_extension(&id, "windows.onRemoved", vec![json!(window_id)])
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Notifies enabled extensions that window focus changed (`windows.onFocusChanged`).
+    pub async fn notify_window_focus_changed(
+        &self,
+        window_id: webext_core::WindowId,
+    ) -> WebExtResult<()> {
+        let ids: Vec<ExtensionId> = self
+            .extensions
+            .read()
+            .unwrap()
+            .values()
+            .filter(|e| e.is_enabled())
+            .map(|e| e.id.clone())
+            .collect();
+        for id in ids {
+            self.emit_to_extension(&id, "windows.onFocusChanged", vec![json!(window_id)])
+                .await?;
         }
         Ok(())
     }

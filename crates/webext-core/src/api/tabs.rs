@@ -83,6 +83,8 @@ pub struct TabQueryInfo {
     #[serde(default)]
     pub audible: Option<bool>,
     #[serde(default)]
+    pub discarded: Option<bool>,
+    #[serde(default)]
     pub muted: Option<bool>,
     #[serde(default)]
     pub highlighted: Option<bool>,
@@ -151,4 +153,23 @@ pub struct UpdateTabProperties {
 pub struct ReloadTabProperties {
     #[serde(default)]
     pub bypass_cache: bool,
+}
+
+/// Properties passed to `tabs.move(tabIds, moveProperties)`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveTabProperties {
+    #[serde(default)]
+    pub window_id: Option<WindowId>,
+    pub index: isize,
+}
+
+/// Options passed to `tabs.captureVisibleTab(windowId, options)`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureVisibleTabOptions {
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub quality: Option<u8>,
 }

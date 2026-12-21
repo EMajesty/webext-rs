@@ -116,4 +116,23 @@ impl CallerContext {
             incognito: false,
         }
     }
+
+    pub fn extension_page(
+        extension_id: impl Into<ExtensionId>,
+        url: impl Into<String>,
+    ) -> Self {
+        let ext = extension_id.into();
+        let url_str = url.into();
+        let ctx_id = ContextId::new(format!("{}:page:{}", ext.as_str(), url_str));
+        Self {
+            extension_id: ext,
+            context_id: ctx_id,
+            context_type: ExecutionContextType::Tab,
+            tab_id: None,
+            window_id: None,
+            frame_id: Some(FrameId::TOP_LEVEL),
+            url: Some(url_str),
+            incognito: false,
+        }
+    }
 }

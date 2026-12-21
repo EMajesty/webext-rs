@@ -16,7 +16,8 @@ use webext_core::api::scripting::{
     CssInjection, ExecutionWorld, InjectionTarget, ScriptInjection, StyleOrigin,
 };
 use webext_core::api::tabs::{
-    CreateTabProperties, ReloadTabProperties, TabQueryInfo, UpdateTabProperties,
+    CaptureVisibleTabOptions, CreateTabProperties, MoveTabProperties, ReloadTabProperties,
+    TabQueryInfo, UpdateTabProperties,
 };
 use webext_core::api::windows::{CreateWindowData, UpdateWindowInfo, WindowGetInfo};
 use webext_core::{
@@ -122,6 +123,61 @@ pub async fn dispatch_tabs<H: BrowserHost>(
             let tab_id: TabId = RpcDispatcher::<H>::parse_args("tabs.duplicate", args)?;
             let dup = tabs.duplicate(tab_id).await?;
             Ok(json!(tab_for_extension(ext, &dup)))
+        }
+        "discard" => {
+            let tab_id: Option<TabId> = if args.is_null() {
+                None
+            } else {
+                Some(RpcDispatcher::<H>::parse_args("tabs.discard", args)?)
+            };
+            let discarded = tabs.discard(tab_id).await?;
+            Ok(json!(discarded.map(|t| tab_for_extension(ext, &t))))
+        }
+        "move" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct MoveArgs {
+                tab_ids: Value,
+                move_properties: MoveTabProperties,
+            }
+            let parsed: MoveArgs = RpcDispatcher::<H>::parse_args("tabs.move", args)?;
+            let single = parsed.tab_ids.is_number();
+            let ids: Vec<TabId> = if single {
+                vec![RpcDispatcher::<H>::parse_args("tabs.move", parsed.tab_ids)?]
+            } else {
+                RpcDispatcher::<H>::parse_args("tabs.move", parsed.tab_ids)?
+            };
+            let moved = tabs.move_tabs(ids, parsed.move_properties).await?;
+            let redacted: Vec<_> = moved.iter().map(|t| tab_for_extension(ext, t)).collect();
+            if single {
+                Ok(json!(redacted.into_iter().next()))
+            } else {
+                Ok(json!(redacted))
+            }
+        }
+        "captureVisibleTab" => {
+            #[derive(Deserialize, Default)]
+            #[serde(rename_all = "camelCase")]
+            struct CaptureArgs {
+                #[serde(default)]
+                window_id: Option<WindowId>,
+                #[serde(default)]
+                options: CaptureVisibleTabOptions,
+            }
+            let parsed: CaptureArgs = if args.is_null() {
+                CaptureArgs::default()
+            } else {
+                RpcDispatcher::<H>::parse_args("tabs.captureVisibleTab", args)?
+            };
+            if let Some(active) = tabs.get_active_tab().await? {
+                if let Some(url) = active.url.as_deref() {
+                    d.require_host_permission(ext, url, Some(active.id))?;
+                }
+            }
+            let data_url = tabs
+                .capture_visible_tab(parsed.window_id, parsed.options)
+                .await?;
+            Ok(json!(data_url))
         }
         "sendMessage" => {
             #[derive(Deserialize)]
@@ -334,6 +390,52 @@ pub async fn dispatch_tabs<H: BrowserHost>(
                     })?;
             scripting
                 .insert_css(
+                    &ext.id,
+                    CssInjection {
+                        target: InjectionTarget {
+                            tab_id: parsed.tab_id,
+                            frame_ids: None,
+                            all_frames: parsed.details.all_frames,
+                        },
+                        files: parsed.details.file.map(|f| vec![f]),
+                        css: parsed.details.code,
+                        origin: StyleOrigin::Author,
+                    },
+                )
+                .await?;
+            Ok(Value::Null)
+        }
+        "removeCSS" => {
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Mv2CssArgs {
+                tab_id: TabId,
+                details: Mv2CssDetails,
+            }
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct Mv2CssDetails {
+                #[serde(default)]
+                file: Option<String>,
+                #[serde(default)]
+                code: Option<String>,
+                #[serde(default)]
+                all_frames: bool,
+            }
+            let parsed: Mv2CssArgs = RpcDispatcher::<H>::parse_args("tabs.removeCSS", args)?;
+            let tab = tabs.get(parsed.tab_id).await?;
+            if let Some(url) = tab.url.as_deref() {
+                d.require_host_permission(ext, url, Some(tab.id))?;
+            }
+            let scripting =
+                d.manager
+                    .host
+                    .scripting()
+                    .ok_or_else(|| WebExtError::UnsupportedApi {
+                        api: "scripting".into(),
+                    })?;
+            scripting
+                .remove_css(
                     &ext.id,
                     CssInjection {
                         target: InjectionTarget {

@@ -32,7 +32,7 @@ pub enum MenuItemType {
 }
 
 /// Properties passed to `menus.create` / `contextMenus.create`.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateMenuProperties {
     #[serde(default)]
@@ -55,6 +55,23 @@ pub struct CreateMenuProperties {
     pub enabled: bool,
     #[serde(default = "default_true")]
     pub visible: bool,
+}
+
+impl Default for CreateMenuProperties {
+    fn default() -> Self {
+        Self {
+            id: None,
+            item_type: MenuItemType::default(),
+            title: None,
+            checked: None,
+            contexts: Vec::new(),
+            parent_id: None,
+            document_url_patterns: Vec::new(),
+            target_url_patterns: Vec::new(),
+            enabled: true,
+            visible: true,
+        }
+    }
 }
 
 fn default_true() -> bool {
